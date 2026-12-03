@@ -11,14 +11,17 @@
 <div class="table-scroll">
 <table>
   <thead>
-    <tr><th>ABS series</th><th>Status</th><th>Override</th></tr>
+    <tr><th>ABS series</th><th>Author</th><th>Status</th><th>Override</th></tr>
   </thead>
   <tbody>
   {% for row in rows %}
   <tr>
-    <td class="title-cell"><a href="/series/{{ row.id }}">{{ row.abs_name }}</a></td>
-    <td><span class="status status-{{ row.status }}">{{ row.status }}</span></td>
-    <td>
+    <td class="title-cell" data-label="Series"><a href="/series/{{ row.id }}">{{ row.abs_name }}</a></td>
+    <td class="authors muted" data-label="Author">
+      <span class="authors-clip">{% for author in row.authors %}{% if !loop.first %}, {% endif %}{% if author.watched %}{% include "star.html" %}{% endif %}<a href="{{ author.url }}">{{ author.name }}</a>{% endfor %}</span>
+    </td>
+    <td data-label="Status"><span class="status status-{{ row.status }}">{{ row.status }}</span></td>
+    <td data-label="Override">
       <form class="inline" method="post" action="/overrides">
         <input type="hidden" name="abs_name" value="{{ row.abs_name }}">
         <input type="text" name="hardcover_series_id" value="{{ row.hardcover_id }}" placeholder="Hardcover series URL or id" aria-label="Hardcover series URL or id">

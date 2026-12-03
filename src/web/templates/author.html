@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+
+{% block title %}{{ name }} - book-release-tracker{% endblock %}
+
+{% block content %}
+<p class="muted"><a href="/authors">&larr; All authors</a></p>
+<h1>{% if watched %}{% include "star.html" %}{% endif %}{{ name }}</h1>
+<p class="lede">
+  {% if watched %}<span class="badge">Watching</span> {% endif %}
+  Current and upcoming books in series you track.
+  {% if !audible_url.is_empty() %}<a href="{{ audible_url }}" target="_blank" rel="noopener">Search on Audible</a>{% endif %}
+</p>
+{% if watched %}
+<form class="inline" method="post" action="/authors/unwatch">
+  <input type="hidden" name="author" value="{{ name }}">
+  <input type="hidden" name="back" value="{{ href }}">
+  <button type="submit" class="ghost">Unwatch</button>
+</form>
+{% else %}
+<form class="inline" method="post" action="/authors/watch">
+  <input type="hidden" name="author" value="{{ name }}">
+  <input type="hidden" name="back" value="{{ href }}">
+  <button type="submit">Watch</button>
+</form>
+{% endif %}
+
+<h2>Upcoming</h2>
+{% if upcoming.is_empty() %}
+<p class="empty">No upcoming books in a tracked series.</p>
+{% else %}
+<div class="table-scroll">
+<table>
+  <thead>
+    <tr><th>Series</th><th>Title</th><th>#</th><th>Release date</th><th>When</th></tr>
+  </thead>
+  <tbody>
+  {% for row in upcoming %}
+  <tr{% if row.series_watched %} class="row-watched"{% endif %}>
+    <td data-label="Series">
+      {% if !row.series_url.is_empty() %}
+      <a href="{{ row.series_url }}" target="_blank" rel="noopener">{{ row.series }}</a>
+      {% else %}
+      {{ row.series }}
+      {% endif %}
+      {% if row.series_watched %} <span class="badge">Watched series</span>{% endif %}
+    </td>
+    <td class="title-cell" data-label="Title">
+      {% if !row.book_url.is_empty() %}
+      <a href="{{ row.book_url }}" target="_blank" rel="noopener">{{ row.title }}</a>
+      {% else %}
+      {{ row.title }}
+      {% endif %}
+    </td>
+    <td data-label="#">{{ row.position }}</td>
+    <td class="date" data-label="Release date">{{ row.release_date }}</td>
+    <td class="muted nowrap" data-label="When">{{ row.when }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+
+<h2>Current</h2>
+{% if current.is_empty() %}
+<p class="empty">No released books in a tracked series.</p>
+{% else %}
+<div class="table-scroll">
+<table>
+  <thead>
+    <tr><th>Series</th><th>Title</th><th>#</th><th>Release date</th><th>When</th><th>Owned</th></tr>
+  </thead>
+  <tbody>
+  {% for row in current %}
+  <tr{% if row.series_watched %} class="row-watched"{% endif %}>
+    <td data-label="Series">
+      {% if !row.series_url.is_empty() %}
+      <a href="{{ row.series_url }}" target="_blank" rel="noopener">{{ row.series }}</a>
+      {% else %}
+      {{ row.series }}
+      {% endif %}
+      {% if row.series_watched %} <span class="badge">Watched series</span>{% endif %}
+    </td>
+    <td class="title-cell" data-label="Title">
+      {% if !row.book_url.is_empty() %}
+      <a href="{{ row.book_url }}" target="_blank" rel="noopener">{{ row.title }}</a>
+      {% else %}
+      {{ row.title }}
+      {% endif %}
+    </td>
+    <td data-label="#">{{ row.position }}</td>
+    <td class="date" data-label="Release date">{{ row.release_date }}</td>
+    <td class="muted nowrap" data-label="When">{{ row.when }}</td>
+    <td data-label="Owned">{% if row.owned %}<span class="status status-ok">owned</span>{% else %}<span class="muted">not owned</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% endblock %}

@@ -6,8 +6,8 @@ use sqlx::SqlitePool;
 use thiserror::Error;
 
 use super::models::{
-    CheckRun, CheckRunStatus, KnownRelease, MatchStatus, OwnedBook, Series, SeriesOverride, Watch,
-    WatchedRelease,
+    AuthorBook, AuthorSummary, CheckRun, CheckRunStatus, KnownRelease, MatchStatus, OwnedBook,
+    Series, SeriesOverride, Watch, WatchedRelease,
 };
 
 /// Errors produced while running a query. Wraps `sqlx::Error` so callers keep
@@ -190,6 +190,11 @@ pub async fn set_series_match(
 /// status/asin if `(series_id, source_book_id)` already exists (the `UNIQUE`
 /// constraint dedupes re-fetches). `first_seen_at` and the notified-at
 /// columns are set only on first insert and never overwritten.
+///
+/// A brand-new row copies notification stamps from any earlier row with the
+/// same Hardcover book id. That happens when Audiobookshelf assigns a series
+/// a new id (an app or library rebuild): the book is new to this series row
+/// but the user was already told about it, so it must not notify again.
 #[allow(clippy::too_many_arguments)] // one arg per column; a params struct would just move the noise
 pub async fn upsert_known_release(
     pool: &SqlitePool,
@@ -203,9 +208,19 @@ pub async fn upsert_known_release(
 ) -> Result<KnownRelease, QueryError> {
     let release = sqlx::query_as::<_, KnownRelease>(
         r#"
-        INSERT INTO known_releases
-            (series_id, source_book_id, title, position, release_date, status, asin, first_seen_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO known_releases (
+            series_id, source_book_id, title, position, release_date, status, asin,
+            first_seen_at, upcoming_notified_at, released_notified_at
+        )
+        VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?,
+            (SELECT upcoming_notified_at FROM known_releases
+              WHERE source_book_id = ? AND upcoming_notified_at IS NOT NULL
+              ORDER BY upcoming_notified_at LIMIT 1),
+            (SELECT released_notified_at FROM known_releases
+              WHERE source_book_id = ? AND released_notified_at IS NOT NULL
+              ORDER BY released_notified_at LIMIT 1)
+        )
         ON CONFLICT(series_id, source_book_id) DO UPDATE SET
             title = excluded.title,
             position = excluded.position,
@@ -223,6 +238,8 @@ pub async fn upsert_known_release(
     .bind(status)
     .bind(asin)
     .bind(Utc::now())
+    .bind(source_book_id)
+    .bind(source_book_id)
     .fetch_one(pool)
     .await?;
 
@@ -259,9 +276,12 @@ pub async fn owned_books_for_series(
 }
 
 /// Archives every active series whose ABS id is not in `seen_abs_ids` and
-/// deletes its owned books and known releases (watches cascade), all in one
-/// transaction. The series row and its match survive so a later sync that
-/// sees it again can restore it. Returns the number of series archived.
+/// deletes its owned books, all in one transaction. Known releases and
+/// watches stay: they hold notification stamps, and dropping them made every
+/// alert fire again the next time the series showed up (a rebuild that
+/// briefly hides series from ABS, or a new ABS series id). The series row
+/// and its match survive so a later sync that sees it again can restore it.
+/// Returns the number of series archived.
 pub async fn archive_missing_series(
     pool: &SqlitePool,
     seen_abs_ids: &[String],
@@ -282,15 +302,15 @@ pub async fn archive_missing_series(
     .await?
     .rows_affected();
 
-    // Also sweeps rows left on already-archived series, keeping this idempotent.
-    for table in ["owned_books", "known_releases"] {
-        sqlx::query(&format!(
-            "DELETE FROM {table} WHERE series_id IN \
-             (SELECT id FROM series WHERE archived_at IS NOT NULL)"
-        ))
-        .execute(&mut *tx)
-        .await?;
-    }
+    // Owned books are a mirror of ABS, so drop them for anything archived.
+    // Known releases are not: their notified-at stamps are what stops a
+    // later sync from sending every alert again.
+    sqlx::query(
+        "DELETE FROM owned_books WHERE series_id IN \
+         (SELECT id FROM series WHERE archived_at IS NOT NULL)",
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     Ok(archived)
@@ -502,14 +522,18 @@ pub async fn recent_check_runs(pool: &SqlitePool, limit: i64) -> Result<Vec<Chec
 }
 
 /// Releases with `status = 'upcoming'`, sorted by `release_date` ascending
-/// with `NULL` dates last (`GET /upcoming`). Releases of ignored series are
-/// left out.
+/// with `NULL` dates last (`GET /upcoming`). Releases of ignored or archived
+/// series are left out. Archived series keep their rows so a later sync does
+/// not notify again, but those books stay off this list until the series is
+/// back.
 pub async fn list_upcoming_releases(pool: &SqlitePool) -> Result<Vec<KnownRelease>, QueryError> {
     let rows = sqlx::query_as::<_, KnownRelease>(
         r#"
         SELECT kr.* FROM known_releases kr
         JOIN series s ON s.id = kr.series_id
-        WHERE kr.status = 'upcoming' AND s.match_status != 'ignored'
+        WHERE kr.status = 'upcoming'
+          AND s.match_status != 'ignored'
+          AND s.archived_at IS NULL
         ORDER BY kr.release_date IS NULL, kr.release_date ASC
         "#,
     )
@@ -520,13 +544,15 @@ pub async fn list_upcoming_releases(pool: &SqlitePool) -> Result<Vec<KnownReleas
 }
 
 /// Releases with `status = 'released'`, newest first (`GET /new`).
-/// Releases of ignored series are left out.
+/// Releases of ignored or archived series are left out.
 pub async fn list_new_releases(pool: &SqlitePool) -> Result<Vec<KnownRelease>, QueryError> {
     let rows = sqlx::query_as::<_, KnownRelease>(
         r#"
         SELECT kr.* FROM known_releases kr
         JOIN series s ON s.id = kr.series_id
-        WHERE kr.status = 'released' AND s.match_status != 'ignored'
+        WHERE kr.status = 'released'
+          AND s.match_status != 'ignored'
+          AND s.archived_at IS NULL
         ORDER BY kr.release_date DESC
         "#,
     )
@@ -553,7 +579,9 @@ pub async fn get_known_release(
 /// Adds a release to the watch list, or updates its reminder window if
 /// already watched. `remind_offset_days` is signed: negative = days before
 /// the release, positive = days after. Changing the window resets the
-/// delivered stamp so the reminder fires again at the new time.
+/// delivered stamp so the reminder fires again at the new time. Saving the
+/// same window again leaves the stamp alone, so a repeated form post cannot
+/// re-send a reminder that already went out.
 pub async fn add_watch(
     pool: &SqlitePool,
     known_release_id: i64,
@@ -565,7 +593,11 @@ pub async fn add_watch(
         VALUES (?, ?, ?)
         ON CONFLICT(known_release_id) DO UPDATE SET
             remind_offset_days = excluded.remind_offset_days,
-            reminder_notified_at = NULL
+            reminder_notified_at = CASE
+                WHEN watches.remind_offset_days = excluded.remind_offset_days
+                    THEN watches.reminder_notified_at
+                ELSE NULL
+            END
         RETURNING *
         "#,
     )
@@ -596,6 +628,7 @@ pub async fn list_watched_releases(pool: &SqlitePool) -> Result<Vec<WatchedRelea
         r#"
         SELECT
             kr.id AS known_release_id,
+            kr.series_id,
             w.remind_offset_days,
             w.reminder_notified_at,
             s.abs_name AS series_name,
@@ -615,9 +648,11 @@ pub async fn list_watched_releases(pool: &SqlitePool) -> Result<Vec<WatchedRelea
     Ok(rows)
 }
 
-/// Watched releases whose reminder window has arrived: a known release date,
-/// `release_date + remind_offset_days` on or before `today`, and no reminder
-/// delivered yet.
+/// Watched releases whose reminder fires today: a known release date,
+/// `release_date + remind_offset_days` equal to `today`, and no reminder
+/// delivered yet. A window that already passed is not due. Restarting the
+/// app must not send reminders for days that are over, and a reminder that
+/// was already delivered stays stamped so it is not sent again.
 pub async fn watches_due_reminder(
     pool: &SqlitePool,
     today: NaiveDate,
@@ -629,6 +664,7 @@ pub async fn watches_due_reminder(
         r#"
         SELECT
             kr.id AS known_release_id,
+            kr.series_id,
             w.remind_offset_days,
             w.reminder_notified_at,
             s.abs_name AS series_name,
@@ -641,7 +677,7 @@ pub async fn watches_due_reminder(
         JOIN series s ON s.id = kr.series_id
         WHERE kr.release_date IS NOT NULL
           AND w.reminder_notified_at IS NULL
-          AND DATE(kr.release_date, w.remind_offset_days || ' days') <= DATE(?)
+          AND DATE(kr.release_date, w.remind_offset_days || ' days') = DATE(?)
         ORDER BY kr.release_date ASC
         "#,
     )
@@ -776,6 +812,166 @@ pub async fn authors_by_series(
     Ok(rows.into_iter().collect())
 }
 
+/// Splits a comma-joined author string the same way the dashboard column does.
+fn split_author_names(joined: &str) -> Vec<String> {
+    joined
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Distinct authors across owned books, with how many series each appears in
+/// and whether the user is watching them. A stored author of "A, B" counts
+/// as two names, matching the author column. Sorted case-insensitively.
+pub async fn list_authors(pool: &SqlitePool) -> Result<Vec<AuthorSummary>, QueryError> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        r#"
+        SELECT series_id, author FROM owned_books
+        WHERE author IS NOT NULL AND TRIM(author) != ''
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let watched = watched_author_keys(pool).await?;
+    let mut grouped: std::collections::HashMap<String, (String, std::collections::HashSet<i64>)> =
+        std::collections::HashMap::new();
+    for (series_id, author) in rows {
+        for name in split_author_names(&author) {
+            let key = name.to_lowercase();
+            let entry = grouped
+                .entry(key)
+                .or_insert_with(|| (name.clone(), std::collections::HashSet::new()));
+            entry.1.insert(series_id);
+        }
+    }
+
+    let mut authors: Vec<AuthorSummary> = grouped
+        .into_iter()
+        .map(|(key, (name, series))| AuthorSummary {
+            watched: watched.contains(&key),
+            series_count: series.len() as i64,
+            name,
+        })
+        .collect();
+    authors.sort_by_key(|author| author.name.to_lowercase());
+    Ok(authors)
+}
+
+/// Lowercased names currently on the author watch list.
+pub async fn watched_author_keys(
+    pool: &SqlitePool,
+) -> Result<std::collections::HashSet<String>, QueryError> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT author FROM author_watches")
+        .fetch_all(pool)
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(name,)| name.trim().to_lowercase())
+        .collect())
+}
+
+/// Marks an author as watched. A second watch for the same name (ignoring
+/// case) keeps the original row. A blank name is ignored.
+pub async fn watch_author(pool: &SqlitePool, author: &str) -> Result<(), QueryError> {
+    let author = author.trim();
+    if author.is_empty() {
+        return Ok(());
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO author_watches (author, created_at)
+        VALUES (?, ?)
+        ON CONFLICT(author) DO NOTHING
+        "#,
+    )
+    .bind(author)
+    .bind(Utc::now())
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// Removes an author from the watch list. Unwatching an unknown name is a no-op.
+pub async fn unwatch_author(pool: &SqlitePool, author: &str) -> Result<(), QueryError> {
+    sqlx::query("DELETE FROM author_watches WHERE author = ? COLLATE NOCASE")
+        .bind(author.trim())
+        .execute(pool)
+        .await?;
+
+    Ok(())
+}
+
+/// Known releases in non-ignored, non-archived series that list `author` on
+/// an owned book. `series_watched` is true when that series has any release
+/// on the watch list.
+pub async fn author_books(pool: &SqlitePool, author: &str) -> Result<Vec<AuthorBook>, QueryError> {
+    let wanted = author.trim().to_lowercase();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pairs: Vec<(i64, String)> = sqlx::query_as(
+        r#"
+        SELECT ob.series_id, ob.author
+        FROM owned_books ob
+        JOIN series s ON s.id = ob.series_id
+        WHERE ob.author IS NOT NULL AND TRIM(ob.author) != ''
+          AND s.match_status != 'ignored'
+          AND s.archived_at IS NULL
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let series_ids: std::collections::HashSet<i64> = pairs
+        .into_iter()
+        .filter(|(_, name)| {
+            split_author_names(name)
+                .iter()
+                .any(|part| part.to_lowercase() == wanted)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if series_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rows = sqlx::query_as::<_, AuthorBook>(
+        r#"
+        SELECT
+            kr.id,
+            kr.series_id,
+            s.abs_name AS series_name,
+            kr.title,
+            kr.position,
+            kr.release_date,
+            kr.status,
+            kr.asin,
+            EXISTS (
+                SELECT 1 FROM watches w
+                JOIN known_releases kr2 ON kr2.id = w.known_release_id
+                WHERE kr2.series_id = kr.series_id
+            ) AS series_watched
+        FROM known_releases kr
+        JOIN series s ON s.id = kr.series_id
+        WHERE s.match_status != 'ignored' AND s.archived_at IS NULL
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter(|book| series_ids.contains(&book.series_id))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,6 +1088,70 @@ mod tests {
             .await
             .expect("count known_releases");
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn upsert_known_release_copies_notified_stamps_onto_a_new_series_row() {
+        let pool = test_pool().await;
+        let original = upsert_series(&pool, "abs-old", "Some Series", false)
+            .await
+            .expect("upsert original");
+        let first = upsert_known_release(
+            &pool,
+            original.id,
+            "hc-book-1",
+            "Book One",
+            Some(1.0),
+            Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
+            ReleaseStatus::Released,
+            None,
+        )
+        .await
+        .expect("first insert");
+        stamp_notified(&pool, first.id, NotifiedKind::Upcoming)
+            .await
+            .expect("stamp upcoming");
+        stamp_notified(&pool, first.id, NotifiedKind::Released)
+            .await
+            .expect("stamp released");
+
+        // Same Hardcover book under a new ABS series id, as after a rebuild.
+        let rebuilt = upsert_series(&pool, "abs-new", "Some Series", false)
+            .await
+            .expect("upsert rebuilt");
+        let copied = upsert_known_release(
+            &pool,
+            rebuilt.id,
+            "hc-book-1",
+            "Book One",
+            Some(1.0),
+            Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
+            ReleaseStatus::Released,
+            None,
+        )
+        .await
+        .expect("copied insert");
+
+        assert_ne!(copied.id, first.id);
+        assert!(copied.upcoming_notified_at.is_some());
+        assert!(copied.released_notified_at.is_some());
+
+        // Re-upserting that new row must not clear the copied stamps.
+        let again = upsert_known_release(
+            &pool,
+            rebuilt.id,
+            "hc-book-1",
+            "Book One (retitled)",
+            Some(1.0),
+            Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
+            ReleaseStatus::Released,
+            None,
+        )
+        .await
+        .expect("re-upsert");
+        assert_eq!(again.id, copied.id);
+        assert!(again.upcoming_notified_at.is_some());
+        assert!(again.released_notified_at.is_some());
     }
 
     #[tokio::test]
@@ -1209,6 +1469,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn author_watch_lists_names_and_flags_watched_series() {
+        let pool = test_pool().await;
+        let today = chrono::Utc::now().date_naive();
+        let watched_series = upsert_series(&pool, "abs-a", "Watched Series", false)
+            .await
+            .expect("watched series");
+        let other = upsert_series(&pool, "abs-b", "Other Series", false)
+            .await
+            .expect("other series");
+        let ignored = upsert_series(&pool, "abs-c", "Ignored Series", false)
+            .await
+            .expect("ignored series");
+        set_series_match(
+            &pool,
+            ignored.id,
+            None,
+            None,
+            None,
+            crate::db::models::MatchStatus::Ignored,
+        )
+        .await
+        .expect("ignore series");
+
+        for (series_id, item, author) in [
+            (watched_series.id, "a1", Some("Ada Lovelace, Bob")),
+            (other.id, "b1", Some("Ada Lovelace")),
+            (ignored.id, "c1", Some("Ada Lovelace")),
+        ] {
+            upsert_owned_book(&pool, series_id, item, item, None, None, None, author)
+                .await
+                .expect("owned book");
+        }
+        let watched_release = upsert_known_release(
+            &pool,
+            watched_series.id,
+            "hc-a",
+            "Next Ada",
+            Some(2.0),
+            Some(today + chrono::Duration::days(4)),
+            ReleaseStatus::Upcoming,
+            None,
+        )
+        .await
+        .expect("upcoming");
+        upsert_known_release(
+            &pool,
+            other.id,
+            "hc-b",
+            "Old Ada",
+            Some(1.0),
+            Some(today - chrono::Duration::days(2)),
+            ReleaseStatus::Released,
+            None,
+        )
+        .await
+        .expect("released");
+        upsert_known_release(
+            &pool,
+            ignored.id,
+            "hc-c",
+            "Hidden Ada",
+            None,
+            Some(today + chrono::Duration::days(1)),
+            ReleaseStatus::Upcoming,
+            None,
+        )
+        .await
+        .expect("ignored release");
+        add_watch(&pool, watched_release.id, -1)
+            .await
+            .expect("watch release");
+
+        let authors = list_authors(&pool).await.expect("authors");
+        let ada = authors
+            .iter()
+            .find(|author| author.name == "Ada Lovelace")
+            .expect("ada");
+        assert_eq!(ada.series_count, 3);
+        assert!(!ada.watched);
+        assert!(authors.iter().any(|author| author.name == "Bob"));
+
+        watch_author(&pool, "ada lovelace").await.expect("watch");
+        let authors = list_authors(&pool).await.expect("authors after watch");
+        assert!(
+            authors
+                .iter()
+                .find(|author| author.name == "Ada Lovelace")
+                .expect("ada")
+                .watched
+        );
+        // A second watch with different case does not add a row.
+        watch_author(&pool, "Ada Lovelace")
+            .await
+            .expect("watch again");
+        assert_eq!(watched_author_keys(&pool).await.expect("keys").len(), 1);
+
+        let books = author_books(&pool, "Ada Lovelace").await.expect("books");
+        assert_eq!(books.len(), 2, "ignored series stays off the author page");
+        let next = books.iter().find(|book| book.title == "Next Ada").unwrap();
+        assert!(next.series_watched);
+        let old = books.iter().find(|book| book.title == "Old Ada").unwrap();
+        assert!(!old.series_watched);
+
+        unwatch_author(&pool, "nobody")
+            .await
+            .expect("unwatch missing");
+        unwatch_author(&pool, "ADA LOVELACE")
+            .await
+            .expect("unwatch");
+        assert!(watched_author_keys(&pool).await.expect("keys").is_empty());
+    }
+
+    #[tokio::test]
     async fn watch_lifecycle_add_update_remove() {
         let pool = test_pool().await;
         let series = upsert_series(&pool, "abs-1", "Some Series", false)
@@ -1231,11 +1604,15 @@ mod tests {
         assert_eq!(watch.remind_offset_days, -3);
         assert!(watch.reminder_notified_at.is_none());
 
-        // Stamp, then change the window: the stamp must reset so the
-        // reminder fires again at the new time.
+        // Stamp, then save the same window: the stamp stays, so the reminder
+        // is not sent again. Changing the window clears it.
         stamp_watch_reminded(&pool, release.id)
             .await
             .expect("stamp watch");
+        let same = add_watch(&pool, release.id, -3)
+            .await
+            .expect("save same window");
+        assert!(same.reminder_notified_at.is_some());
         let updated = add_watch(&pool, release.id, 7).await.expect("update watch");
         assert_eq!(updated.id, watch.id);
         assert_eq!(updated.remind_offset_days, 7);
@@ -1296,18 +1673,23 @@ mod tests {
                 .expect("books")
                 .is_empty()
         );
-        assert!(
+        // Notification state survives an archive, so the series coming back
+        // does not announce the same books again.
+        assert_eq!(
             known_releases_for_series(&pool, gone.id)
                 .await
                 .expect("kr")
-                .is_empty()
+                .len(),
+            1
         );
         assert!(
             watched_release_ids(&pool)
                 .await
                 .expect("watches")
-                .is_empty()
+                .contains(&release.id)
         );
+        let upcoming = list_upcoming_releases(&pool).await.expect("upcoming");
+        assert!(upcoming.iter().all(|row| row.series_id != gone.id));
         // The kept series is untouched.
         let kept_row = get_series(&pool, kept.id).await.expect("get").expect("row");
         assert!(kept_row.archived_at.is_none());
@@ -1445,6 +1827,37 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].known_release_id, due.id);
         assert_eq!(pending[0].remind_offset_days, 7);
+    }
+
+    #[tokio::test]
+    async fn watches_due_reminder_skips_a_window_that_already_passed() {
+        let pool = test_pool().await;
+        let today = chrono::Utc::now().date_naive();
+        let series = upsert_series(&pool, "abs-1", "Some Series", false)
+            .await
+            .expect("upsert series");
+
+        // Trigger was yesterday (release day itself).
+        let past = upsert_known_release(
+            &pool,
+            series.id,
+            "hc-past",
+            "Yesterday",
+            None,
+            Some(today - chrono::Duration::days(1)),
+            ReleaseStatus::Released,
+            None,
+        )
+        .await
+        .expect("upsert past");
+        add_watch(&pool, past.id, 0).await.expect("watch past");
+
+        assert!(
+            watches_due_reminder(&pool, today)
+                .await
+                .expect("due list")
+                .is_empty()
+        );
     }
 
     #[tokio::test]

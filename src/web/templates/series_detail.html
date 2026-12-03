@@ -5,6 +5,11 @@
 {% block content %}
 <p class="muted"><a href="/series">&larr; All series</a></p>
 <h1>{{ abs_name }}</h1>
+{% if !authors.is_empty() %}
+<p class="authors">
+  {% for author in authors %}{% if !loop.first %}, {% endif %}{% if author.watched %}{% include "star.html" %}{% endif %}<a href="{{ author.url }}">{{ author.name }}</a>{% endfor %}
+</p>
+{% endif %}
 <p class="lede">
   <span class="status status-{{ status }}">{{ status }}</span>
   {% if !hardcover_url.is_empty() %}
@@ -35,17 +40,17 @@
   <tbody>
   {% for row in upcoming %}
   <tr>
-    <td>{{ row.position }}</td>
-    <td class="title-cell">
+    <td data-label="#">{{ row.position }}</td>
+    <td class="title-cell" data-label="Title">
       {% if !row.book_url.is_empty() %}
       <a href="{{ row.book_url }}" target="_blank" rel="noopener">{{ row.title }}</a>
       {% else %}
       {{ row.title }}
       {% endif %}
     </td>
-    <td class="date">{{ row.release_date }}</td>
-    <td class="muted nowrap">{{ row.when }}</td>
-    <td>
+    <td class="date" data-label="Release date">{{ row.release_date }}</td>
+    <td class="muted nowrap" data-label="When">{{ row.when }}</td>
+    <td data-label="">
       {% if row.watched %}
       <form class="inline" method="post" action="/watch/remove">
         <input type="hidden" name="release_id" value="{{ row.id }}">
@@ -106,17 +111,17 @@
   <tbody>
   {% for row in released %}
   <tr>
-    <td>{{ row.position }}</td>
-    <td class="title-cell">
+    <td data-label="#">{{ row.position }}</td>
+    <td class="title-cell" data-label="Title">
       {% if !row.book_url.is_empty() %}
       <a href="{{ row.book_url }}" target="_blank" rel="noopener">{{ row.title }}</a>
       {% else %}
       {{ row.title }}
       {% endif %}
     </td>
-    <td class="date">{{ row.release_date }}</td>
-    <td class="muted nowrap">{{ row.when }}</td>
-    <td>{% if row.owned %}<span class="status status-ok">owned</span>{% else %}<span class="muted">not owned</span>{% endif %}</td>
+    <td class="date" data-label="Release date">{{ row.release_date }}</td>
+    <td class="muted nowrap" data-label="When">{{ row.when }}</td>
+    <td data-label="Owned">{% if row.owned %}<span class="status status-ok">owned</span>{% else %}<span class="muted">not owned</span>{% endif %}</td>
   </tr>
   {% endfor %}
   </tbody>

@@ -5,37 +5,31 @@
 {% block content %}
 <style>
   .settings fieldset {
-    border: 1px solid var(--rule); border-radius: 3px;
-    margin: 0 0 1.6rem; padding: 0.9rem 1.2rem 1.2rem;
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--card); margin: 0 0 1.25rem; padding: 0.9rem 1.1rem 1.1rem;
   }
-  .settings legend {
-    font-family: var(--serif); font-size: 1.05rem; font-weight: 600;
-    padding: 0 0.5rem;
-  }
-  .settings .field { display: flex; flex-wrap: wrap; gap: 0.3rem 1rem; align-items: baseline; margin: 0.55rem 0; }
+  .settings legend { font-size: 0.95rem; font-weight: 600; padding: 0 0.4rem; }
+  .settings .fieldset-note { margin: 0.15rem 0 0.8rem; color: var(--muted-foreground); font-size: 0.875rem; }
+  .settings .field { display: flex; flex-wrap: wrap; gap: 0.3rem 1rem; align-items: center; margin: 0.65rem 0; }
   .settings .field > label:first-child {
-    width: 13rem; font-size: 0.82rem; color: var(--ink-soft);
+    width: 13rem; font-size: 0.875rem; color: var(--muted-foreground);
   }
   .settings input[type="text"], .settings input[type="password"], .settings input[type="number"], .settings input[type="url"], .settings select {
-    font: inherit; font-size: 0.88rem; color: var(--ink);
-    background: var(--paper-raised); border: 1px solid var(--rule);
-    border-radius: 2px; padding: 0.35rem 0.6rem; width: min(24rem, 100%);
+    width: min(24rem, 100%);
   }
   .settings input[type="number"] { width: 8rem; }
   .settings select { width: min(16rem, 100%); }
-  .settings input:focus, .settings select:focus { outline: none; border-color: var(--accent); }
-  .settings input[aria-invalid="true"] { border-color: var(--bad); background: color-mix(in oklch, var(--bad) 8%, var(--paper-raised)); }
-  .settings .hint { font-size: 0.78rem; color: var(--ink-soft); flex-basis: 100%; margin-left: 14rem; }
-  @media (max-width: 40rem) { .settings .hint { margin-left: 0; } }
-  .settings label.check { font-size: 0.88rem; display: flex; gap: 0.45rem; align-items: center; cursor: pointer; }
-  .settings .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
-  .form-errors {
-    border-left: 3px solid var(--bad); background: var(--paper-raised);
-    padding: 0.6rem 0.9rem; margin: 0 0 1.4rem;
+  .settings input[aria-invalid="true"] {
+    border-color: var(--destructive);
+    box-shadow: 0 0 0 3px color-mix(in oklch, var(--destructive) 25%, transparent);
   }
-  .form-errors strong { font-family: var(--serif); }
-  .form-errors ul { margin: 0.4rem 0 0; padding-left: 1.2rem; }
-  .form-errors li { font-size: 0.85rem; }
+  .settings .hint { font-size: 0.8125rem; color: var(--muted-foreground); flex-basis: 100%; margin-left: 14rem; }
+  @media (max-width: 640px) {
+    .settings .hint { margin-left: 0; }
+    .settings .field > label:first-child { width: 100%; }
+    .settings input[type="text"], .settings input[type="password"], .settings input[type="url"], .settings select { width: 100%; }
+  }
+  .settings label.check { font-size: 0.875rem; display: flex; gap: 0.45rem; align-items: center; cursor: pointer; }
 </style>
 
 <h1>Settings</h1>
@@ -84,6 +78,7 @@
 
   <fieldset>
     <legend>Hardcover</legend>
+    <p class="fieldset-note">Matches your series against <a href="https://hardcover.app/" target="_blank" rel="noopener">Hardcover</a>.</p>
     <div class="field">
       <label for="hc_token">API token</label>
       {% if hc_token_set %}
@@ -172,6 +167,10 @@
       {% else %}
       <input type="password" id="ntfy_token" name="ntfy_token" placeholder="not set (optional)" autocomplete="off">
       {% endif %}
+    </div>
+    <div class="field">
+      <button type="submit" class="ghost" formaction="/settings/test-ntfy" formnovalidate>Send test notification</button>
+      <span class="hint">Sends a test notification using the values above (no need to save first).</span>
     </div>
   </fieldset>
 

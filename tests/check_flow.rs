@@ -887,6 +887,8 @@ async fn series_removed_from_abs_is_archived_and_restored_when_re_added() {
     assert_eq!(report.series_checked, 1);
     assert_eq!(series_archive_state(&pool, "ser1").await, (false, 1));
     assert_eq!(series_archive_state(&pool, "ser2").await, (true, 0));
+    // Known releases stay, so restoring the series does not look like a
+    // first sight of those books.
     let (known,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM known_releases kr JOIN series s ON s.id = kr.series_id \
          WHERE s.abs_series_id = 'ser2'",
@@ -894,13 +896,15 @@ async fn series_removed_from_abs_is_archived_and_restored_when_re_added() {
     .fetch_one(&pool)
     .await
     .expect("count");
-    assert_eq!(known, 0);
+    assert_eq!(known, 1);
 
-    // Re-added in ABS: the next sync restores the series and its books.
+    // Re-added in ABS: the next sync restores the series and its books,
+    // without announcing anything that was already notified.
     abs_server.reset().await;
     mount_abs_two_series(&abs_server).await;
     let report = run().await.expect("third run");
     assert_eq!(report.series_checked, 2);
+    assert_eq!(report.events_found, 0);
     assert_eq!(series_archive_state(&pool, "ser2").await, (false, 1));
 }
 

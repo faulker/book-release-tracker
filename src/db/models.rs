@@ -124,11 +124,36 @@ pub struct Watch {
     pub created_at: DateTime<Utc>,
 }
 
+/// One author known from owned books, for the authors page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthorSummary {
+    pub name: String,
+    /// Distinct tracked series that list this author on an owned book.
+    pub series_count: i64,
+    pub watched: bool,
+}
+
+/// A known release in a series that lists an author on an owned book.
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct AuthorBook {
+    pub id: i64,
+    pub series_id: i64,
+    pub series_name: String,
+    pub title: String,
+    pub position: Option<f64>,
+    pub release_date: Option<NaiveDate>,
+    pub status: ReleaseStatus,
+    pub asin: Option<String>,
+    /// True when any release in this series is on the watch list.
+    pub series_watched: bool,
+}
+
 /// A watch joined with its release and series, for the watchlist page and
 /// the reminder dispatcher.
 #[derive(Debug, Clone, PartialEq, FromRow)]
 pub struct WatchedRelease {
     pub known_release_id: i64,
+    pub series_id: i64,
     pub remind_offset_days: i64,
     pub reminder_notified_at: Option<DateTime<Utc>>,
     pub series_name: String,

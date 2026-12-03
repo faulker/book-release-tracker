@@ -13,7 +13,7 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 
 use crate::abs::{AbsClient, AbsError, ItemMetadata};
-use crate::db::models::{CheckRunStatus, MatchStatus, OwnedBook, Series};
+use crate::db::models::{CheckRunStatus, KnownRelease, MatchStatus, OwnedBook, Series};
 use crate::db::queries::{self, NotifiedKind, QueryError};
 use crate::diff::{ReleaseEvent, ReleaseEventData, diff_and_classify};
 use crate::matching::{MatchOutcome, normalize_series_name, pick_series_match};
@@ -223,11 +223,13 @@ pub async fn with_timeout(
     }
 }
 
-/// Sends reminder notifications for watched releases whose reminder window
-/// (`release_date + remind_offset_days`) has arrived, stamping each watch
-/// once at least one notifier delivered it. Returns how many reminders were
-/// sent. Called at the start of every check run so reminders go out even
-/// when ABS is unreachable.
+/// Sends reminder notifications for watched releases whose reminder day is
+/// today (`release_date + remind_offset_days`), stamping each watch once at
+/// least one notifier delivered it. A reminder whose day has already passed
+/// is left alone, so a restart cannot re-send it, and a stamp from an
+/// earlier run keeps today's reminder from firing twice. Returns how many
+/// reminders were sent. Called at the start of every check run so reminders
+/// go out even when ABS is unreachable.
 pub async fn process_reminders(
     pool: &SqlitePool,
     notifiers: &[Box<dyn Notifier>],
@@ -287,8 +289,9 @@ async fn finalize(pool: &SqlitePool, run_id: i64, report: &CheckReport) -> Resul
 /// `owned_books` rows as it goes. `is_completed` is passed as `false` since
 /// ABS has no completion concept; Hardcover's flag is a matching-time detail.
 /// Once every library has synced, series ABS no longer lists are archived
-/// (their books dropped); a sync that returns no series at all archives
-/// nothing, so an empty or misconfigured ABS can't wipe the database.
+/// (owned books dropped; known releases and their notification stamps stay).
+/// A sync that returns no series at all archives nothing, so an empty or
+/// misconfigured ABS can't wipe the database.
 async fn sync_abs(
     pool: &SqlitePool,
     abs: &AbsClient,
@@ -405,9 +408,11 @@ async fn process_series(
     );
 
     // Persist every remote book's state up front, regardless of notification
-    // outcome, and remember row ids keyed by book identity so events (which
+    // outcome, and remember rows keyed by book identity so events (which
     // don't carry the source_book_id) can be stamped after notifiers run.
-    let mut row_ids: HashMap<EventKey, i64> = HashMap::new();
+    // A row may already be stamped: the same Hardcover book was notified
+    // under a previous series row, and the insert copied those stamps.
+    let mut rows: HashMap<EventKey, KnownRelease> = HashMap::new();
     for upsert in &upserts {
         let row = queries::upsert_known_release(
             pool,
@@ -420,11 +425,19 @@ async fn process_series(
             upsert.asin.as_deref(),
         )
         .await?;
-        row_ids.insert(
+        rows.insert(
             EventKey::from_book(&upsert.title, upsert.release_date, upsert.position),
-            row.id,
+            row,
         );
     }
+
+    // Drop events this book was already notified for. diff_and_classify only
+    // sees this series' rows, so a book carried over from an older series row
+    // still looks new until we check the stamps the upsert just preserved.
+    let events: Vec<_> = events
+        .into_iter()
+        .filter(|event| notification_still_due(event, &rows))
+        .collect();
 
     // Steps 5-6: enrich, notify, and stamp only when >=1 notifier succeeded.
     let event_count = events.len();
@@ -452,8 +465,8 @@ async fn process_series(
             );
             continue;
         }
-        match row_ids.get(&EventKey::from_event(data)) {
-            Some(&row_id) => queries::stamp_notified(pool, row_id, kind).await?,
+        match rows.get(&EventKey::from_event(data)) {
+            Some(row) => queries::stamp_notified(pool, row.id, kind).await?,
             // Every event comes from a remote book that was just upserted, so
             // a miss here is a bookkeeping bug; log it rather than panicking.
             None => error!(
@@ -612,6 +625,22 @@ async fn enrich_event(event: &mut ReleaseEvent, enricher: Option<&AudnexusClient
     }
 }
 
+/// Whether `event` still needs a notification. Already-stamped rows are
+/// skipped, including stamps copied from an older series row for the same
+/// Hardcover book. Reminders are never produced here.
+fn notification_still_due(event: &ReleaseEvent, rows: &HashMap<EventKey, KnownRelease>) -> bool {
+    let (upcoming, data) = match event {
+        ReleaseEvent::Upcoming(data) => (true, data),
+        ReleaseEvent::NewRelease(data) => (false, data),
+        ReleaseEvent::Reminder(_) => return true,
+    };
+    match rows.get(&EventKey::from_event(data)) {
+        Some(row) if upcoming => row.upcoming_notified_at.is_none(),
+        Some(row) => row.released_notified_at.is_none(),
+        None => true,
+    }
+}
+
 /// Identity of a remote book, used to map a `ReleaseEvent` (which carries no
 /// `source_book_id`) back to the `known_releases` row upserted for the same
 /// book. Position is compared by exact f64 bits: both sides come from the
@@ -734,7 +763,9 @@ mod tests {
         )
         .await
         .expect("upsert release");
-        queries::add_watch(&pool, release.id, -3)
+        // Release is in 2 days and the reminder is 2 days before, so the
+        // trigger day is today. A window that already passed must not send.
+        queries::add_watch(&pool, release.id, -2)
             .await
             .expect("add watch");
 
@@ -749,6 +780,37 @@ mod tests {
         let sent = process_reminders(&pool, &notifiers, today)
             .await
             .expect("process reminders again");
+        assert_eq!(sent, 0);
+    }
+
+    #[tokio::test]
+    async fn process_reminders_skips_a_window_that_already_passed() {
+        let pool = crate::db::init(":memory:").await.expect("init db");
+        let today = Utc::now().date_naive();
+        let series = queries::upsert_series(&pool, "abs-1", "The Expanse", false)
+            .await
+            .expect("upsert series");
+        // Released yesterday, remind on release day: the trigger was yesterday.
+        let release = queries::upsert_known_release(
+            &pool,
+            series.id,
+            "hc-1",
+            "Leviathan Falls",
+            None,
+            Some(today - Duration::days(1)),
+            ReleaseStatus::Released,
+            None,
+        )
+        .await
+        .expect("upsert release");
+        queries::add_watch(&pool, release.id, 0)
+            .await
+            .expect("add watch");
+
+        let notifiers: Vec<Box<dyn Notifier>> = vec![Box::new(LogNotifier)];
+        let sent = process_reminders(&pool, &notifiers, today)
+            .await
+            .expect("process reminders");
         assert_eq!(sent, 0);
     }
 
@@ -800,6 +862,57 @@ mod tests {
             EventKey::from_event(&data),
             EventKey::from_book("Book Two", Some(date), Some(2.0))
         );
+    }
+
+    #[test]
+    fn already_stamped_rows_are_not_notified_again() {
+        let date = NaiveDate::from_ymd_opt(2026, 8, 1).unwrap();
+        let now = Utc::now();
+        let data = ReleaseEventData {
+            series_name: "Series".into(),
+            book_title: "Book Two".into(),
+            position: Some(2.0),
+            release_date: date,
+            asin: None,
+            narrators: None,
+            runtime_minutes: None,
+            summary: None,
+        };
+        let mut row = KnownRelease {
+            id: 7,
+            series_id: 1,
+            source_book_id: "hc-1".into(),
+            title: data.book_title.clone(),
+            position: data.position,
+            release_date: Some(date),
+            status: ReleaseStatus::Upcoming,
+            asin: None,
+            first_seen_at: now,
+            upcoming_notified_at: Some(now),
+            released_notified_at: None,
+        };
+        let mut rows = HashMap::new();
+        rows.insert(EventKey::from_event(&data), row.clone());
+
+        assert!(!notification_still_due(
+            &ReleaseEvent::Upcoming(data.clone()),
+            &rows
+        ));
+
+        row.upcoming_notified_at = None;
+        row.released_notified_at = Some(now);
+        row.status = ReleaseStatus::Released;
+        rows.insert(EventKey::from_event(&data), row);
+        assert!(!notification_still_due(
+            &ReleaseEvent::NewRelease(data.clone()),
+            &rows
+        ));
+
+        rows.clear();
+        assert!(notification_still_due(
+            &ReleaseEvent::NewRelease(data),
+            &rows
+        ));
     }
 
     #[tokio::test]

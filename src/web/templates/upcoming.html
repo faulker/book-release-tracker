@@ -24,27 +24,27 @@
   <tbody>
   {% for row in rows %}
   <tr data-search="{{ row.series }} {{ row.author }}" data-state="{% if row.watched %}watched{% else %}unwatched{% endif %}"{% if row.watched %} class="row-watched"{% endif %}>
-    <td>
+    <td data-label="Series">
       {% if !row.series_url.is_empty() %}
       <a href="{{ row.series_url }}" target="_blank" rel="noopener">{{ row.series }}</a>
       {% else %}
       {{ row.series }}
       {% endif %}
     </td>
-    <td class="muted">
-      {% for author in row.authors %}{% if !loop.first %}, {% endif %}<a href="{{ author.url }}" target="_blank" rel="noopener">{{ author.name }}</a>{% endfor %}
+    <td class="authors muted" data-label="Author" title="{{ row.author }}">
+      <span class="authors-clip">{% for author in row.authors %}{% if !loop.first %}, {% endif %}{% if author.watched %}{% include "star.html" %}{% endif %}<a href="{{ author.url }}">{{ author.name }}</a>{% endfor %}</span>
     </td>
-    <td class="title-cell">
+    <td class="title-cell" data-label="Title">
       {% if !row.book_url.is_empty() %}
       <a href="{{ row.book_url }}" target="_blank" rel="noopener">{{ row.title }}</a>
       {% else %}
       {{ row.title }}
       {% endif %}
     </td>
-    <td>{{ row.position }}</td>
-    <td class="date">{{ row.release_date }}</td>
-    <td class="muted nowrap">{{ row.when }}</td>
-    <td>
+    <td data-label="#">{{ row.position }}</td>
+    <td class="date" data-label="Release date">{{ row.release_date }}</td>
+    <td class="muted nowrap" data-label="When">{{ row.when }}</td>
+    <td data-label="">
       {% if row.watched %}
       <form class="inline" method="post" action="/watch/remove">
         <input type="hidden" name="release_id" value="{{ row.id }}">

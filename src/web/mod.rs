@@ -55,6 +55,10 @@ pub fn router(state: AppState) -> Router {
         .route("/series/ignore", post(handlers::set_ignore))
         .route("/upcoming", get(handlers::upcoming))
         .route("/new", get(handlers::new_releases))
+        .route("/authors", get(handlers::authors))
+        .route("/authors/{name}", get(handlers::author_detail))
+        .route("/authors/watch", post(handlers::watch_author))
+        .route("/authors/unwatch", post(handlers::unwatch_author))
         .route("/watchlist", get(handlers::watchlist))
         .route("/watch", post(handlers::add_watch))
         .route("/watch/remove", post(handlers::remove_watch))
@@ -64,6 +68,7 @@ pub fn router(state: AppState) -> Router {
             get(handlers::settings).post(handlers::save_settings),
         )
         .route("/settings/test-email", post(handlers::test_email))
+        .route("/settings/test-ntfy", post(handlers::test_ntfy))
         .route("/overrides", post(handlers::save_override))
         .route("/check", post(handlers::run_now))
         .with_state(state)

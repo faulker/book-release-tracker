@@ -2,7 +2,7 @@
 //! Handlers pre-format everything into plain-string view rows so the askama
 //! templates stay logic-free.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use askama::Template;
 use askama_web::WebTemplate;
@@ -134,7 +134,8 @@ struct ReleaseRow {
     series_url: String,
     /// Comma-joined author names, feeding the client-side text filter.
     author: String,
-    /// One display link per author.
+    /// One display link per author. `url` is the in-app author page.
+    /// Watched authors carry `watched` so the template can star that name.
     authors: Vec<AuthorLink>,
     title: String,
     /// Audible product page for the release; empty when no ASIN is known.
@@ -144,10 +145,12 @@ struct ReleaseRow {
     when: String,
 }
 
-/// One linked author name; `url` points at an Audible author search.
+/// One linked author name. `url` is this app's author page. `watched` is
+/// true when that name is on the author watch list.
 struct AuthorLink {
     name: String,
     url: String,
+    watched: bool,
 }
 
 /// Upcoming-releases page.
@@ -193,6 +196,7 @@ async fn release_rows(
         .collect();
     let authors = queries::authors_by_series(pool).await?;
     let watched = queries::watched_release_ids(pool).await?;
+    let watched_authors = queries::watched_author_keys(pool).await?;
 
     let today = Utc::now().date_naive();
     Ok(releases
@@ -211,10 +215,7 @@ async fn release_rows(
                     .get(&release.series_id)
                     .map(|joined| fmt_authors(joined))
                     .unwrap_or_default(),
-                authors: authors
-                    .get(&release.series_id)
-                    .map(|joined| author_links(joined))
-                    .unwrap_or_default(),
+                authors: series_author_links(&authors, release.series_id, &watched_authors),
                 title: release.title.clone(),
                 book_url: book_url(release.asin.as_deref()),
                 position: fmt_position(release.position),
@@ -244,22 +245,59 @@ fn book_url(asin: Option<&str>) -> String {
 }
 
 /// Splits SQL's comma-joined author list ("A,B") into display links, each
-/// pointing at an Audible author search with the name percent-encoded.
-fn author_links(joined: &str) -> Vec<AuthorLink> {
+/// pointing at that author's page in this app. A name is starred when its
+/// lowercased form is in `watched`.
+fn author_links(joined: &str, watched: &HashSet<String>) -> Vec<AuthorLink> {
     joined
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(|name| AuthorLink {
-            url: reqwest::Url::parse_with_params(
-                "https://www.audible.com/search",
-                [("searchAuthor", name)],
-            )
-            .map(|url| url.to_string())
-            .unwrap_or_default(),
+            watched: watched.contains(&name.to_lowercase()),
+            url: author_href(name),
             name: name.to_string(),
         })
         .collect()
+}
+
+/// Author links for one series, or an empty list when it has no owned-book
+/// authors.
+fn series_author_links(
+    authors: &HashMap<i64, String>,
+    series_id: i64,
+    watched: &HashSet<String>,
+) -> Vec<AuthorLink> {
+    authors
+        .get(&series_id)
+        .map(|joined| author_links(joined, watched))
+        .unwrap_or_default()
+}
+
+/// In-app page for one author. The name is percent-encoded so spaces and
+/// punctuation survive the path.
+fn author_href(name: &str) -> String {
+    format!("/authors/{}", percent_encode(name))
+}
+
+/// Audible author search, kept on the author page as an outbound link.
+fn audible_author_url(name: &str) -> String {
+    reqwest::Url::parse_with_params("https://www.audible.com/search", [("searchAuthor", name)])
+        .map(|url| url.to_string())
+        .unwrap_or_default()
+}
+
+/// Percent-encodes a path segment. Unreserved characters stay raw.
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 /// Watchlist page: releases the user asked to be reminded about.
@@ -275,6 +313,7 @@ pub struct WatchlistTemplate {
 struct WatchRow {
     id: i64,
     series: String,
+    authors: Vec<AuthorLink>,
     title: String,
     position: String,
     release_date: String,
@@ -287,6 +326,8 @@ struct WatchRow {
 /// `GET /watchlist`: every watched release, soonest first.
 pub async fn watchlist(State(state): State<AppState>) -> Result<WatchlistTemplate, WebError> {
     let watches = queries::list_watched_releases(&state.pool).await?;
+    let authors = queries::authors_by_series(&state.pool).await?;
+    let watched_authors = queries::watched_author_keys(&state.pool).await?;
 
     let today = Utc::now().date_naive();
     Ok(WatchlistTemplate {
@@ -295,6 +336,7 @@ pub async fn watchlist(State(state): State<AppState>) -> Result<WatchlistTemplat
             .map(|watch| WatchRow {
                 id: watch.known_release_id,
                 series: watch.series_name,
+                authors: series_author_links(&authors, watch.series_id, &watched_authors),
                 title: watch.title,
                 position: fmt_position(watch.position),
                 release_date: watch
@@ -401,6 +443,191 @@ pub async fn remove_watch(
     Ok(Redirect::to(watch_back(&form.back)).into_response())
 }
 
+/// Authors page: every author Audiobookshelf stored on an owned book.
+#[derive(Template, WebTemplate)]
+#[template(path = "authors.html")]
+pub struct AuthorsTemplate {
+    rows: Vec<AuthorRow>,
+}
+
+/// One author on the authors page.
+struct AuthorRow {
+    name: String,
+    href: String,
+    series_count: i64,
+    watched: bool,
+}
+
+/// `GET /authors`: distinct owned-book authors, with a watch toggle.
+pub async fn authors(State(state): State<AppState>) -> Result<AuthorsTemplate, WebError> {
+    let rows = queries::list_authors(&state.pool).await?;
+    Ok(AuthorsTemplate {
+        rows: rows
+            .into_iter()
+            .map(|row| AuthorRow {
+                href: author_href(&row.name),
+                series_count: row.series_count,
+                watched: row.watched,
+                name: row.name,
+            })
+            .collect(),
+    })
+}
+
+/// One author's tracked books, split into upcoming and current.
+#[derive(Template, WebTemplate)]
+#[template(path = "author.html")]
+pub struct AuthorTemplate {
+    name: String,
+    href: String,
+    audible_url: String,
+    watched: bool,
+    upcoming: Vec<AuthorBookRow>,
+    current: Vec<AuthorBookRow>,
+}
+
+/// One book on the author page.
+struct AuthorBookRow {
+    series: String,
+    series_url: String,
+    title: String,
+    book_url: String,
+    position: String,
+    release_date: String,
+    when: String,
+    /// The series has at least one release on the watch list.
+    series_watched: bool,
+    owned: bool,
+}
+
+/// `GET /authors/{name}`: current and upcoming books in series that list
+/// this author. Books in a series with a watch are highlighted.
+pub async fn author_detail(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<AuthorTemplate, WebError> {
+    let name = name.trim().to_string();
+    let books = queries::author_books(&state.pool, &name).await?;
+    let watched = queries::watched_author_keys(&state.pool)
+        .await?
+        .contains(&name.to_lowercase());
+    let series_slugs: HashMap<i64, Option<String>> = queries::list_series(&state.pool)
+        .await?
+        .into_iter()
+        .map(|series| (series.id, series.hardcover_slug))
+        .collect();
+    let today = Utc::now().date_naive();
+
+    let mut upcoming_books = Vec::new();
+    let mut current_books = Vec::new();
+    for book in books {
+        match book.status {
+            ReleaseStatus::Upcoming => upcoming_books.push(book),
+            ReleaseStatus::Released | ReleaseStatus::Owned => current_books.push(book),
+        }
+    }
+    upcoming_books.sort_by(|a, b| cmp_date_asc(a.release_date, b.release_date));
+    current_books.sort_by(|a, b| cmp_date_desc(a.release_date, b.release_date));
+
+    let to_row = |book: crate::db::models::AuthorBook| AuthorBookRow {
+        series_url: series_url(
+            series_slugs
+                .get(&book.series_id)
+                .and_then(|slug| slug.as_deref()),
+        ),
+        series: book.series_name,
+        book_url: book_url(book.asin.as_deref()),
+        position: fmt_position(book.position),
+        release_date: book
+            .release_date
+            .map(|date| date.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        when: book
+            .release_date
+            .map(|date| fmt_days_until(days_until(today, date)))
+            .unwrap_or_default(),
+        series_watched: book.series_watched,
+        owned: book.status == ReleaseStatus::Owned,
+        title: book.title,
+    };
+
+    Ok(AuthorTemplate {
+        href: author_href(&name),
+        audible_url: audible_author_url(&name),
+        watched,
+        upcoming: upcoming_books.into_iter().map(&to_row).collect(),
+        current: current_books.into_iter().map(to_row).collect(),
+        name,
+    })
+}
+
+/// Form body for watching or unwatching an author.
+#[derive(Debug, Deserialize)]
+pub struct AuthorWatchForm {
+    pub author: String,
+    #[serde(default)]
+    pub back: String,
+}
+
+/// Only return to the authors list or an author page.
+fn author_back(back: &str) -> &str {
+    if back == "/authors" || is_author_path(back) {
+        back
+    } else {
+        "/authors"
+    }
+}
+
+/// True for `/authors/{name}` with a single path segment.
+fn is_author_path(path: &str) -> bool {
+    path.strip_prefix("/authors/")
+        .is_some_and(|name| !name.is_empty() && !name.contains('/') && !name.contains(['?', '#']))
+}
+
+/// `POST /authors/watch`: flags an author. Blank names are rejected.
+pub async fn watch_author(
+    State(state): State<AppState>,
+    Form(form): Form<AuthorWatchForm>,
+) -> Result<Response, WebError> {
+    let back = author_back(&form.back);
+    let name = form.author.trim();
+    if name.is_empty() {
+        return Ok(error_redirect(back, "Author name is required."));
+    }
+    queries::watch_author(&state.pool, name).await?;
+    Ok(Redirect::to(back).into_response())
+}
+
+/// `POST /authors/unwatch`: clears an author flag. An unknown name is a no-op.
+pub async fn unwatch_author(
+    State(state): State<AppState>,
+    Form(form): Form<AuthorWatchForm>,
+) -> Result<Response, WebError> {
+    let back = author_back(&form.back);
+    queries::unwatch_author(&state.pool, &form.author).await?;
+    Ok(Redirect::to(back).into_response())
+}
+
+/// Upcoming dates sort soonest first, unknown dates last.
+fn cmp_date_asc(a: Option<NaiveDate>, b: Option<NaiveDate>) -> std::cmp::Ordering {
+    match (a, b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(a), Some(b)) => a.cmp(&b),
+    }
+}
+
+/// Released dates sort newest first, unknown dates last.
+fn cmp_date_desc(a: Option<NaiveDate>, b: Option<NaiveDate>) -> std::cmp::Ordering {
+    match (a, b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(a), Some(b)) => b.cmp(&a),
+    }
+}
+
 /// Series overview page: every tracked series with its release outlook and
 /// ignore/unignore actions.
 #[derive(Template, WebTemplate)]
@@ -416,7 +643,10 @@ pub struct SeriesTemplate {
 struct SeriesRow {
     id: i64,
     abs_name: String,
+    /// Full author list, for the cell tooltip and the text filter.
     authors: String,
+    /// One in-app link per author. The cell clips this to one line.
+    author_links: Vec<AuthorLink>,
     status: &'static str,
     ignored: bool,
     /// No longer listed in ABS; hidden unless the archived filter is chosen.
@@ -435,15 +665,18 @@ struct SeriesRow {
 pub async fn series(State(state): State<AppState>) -> Result<SeriesTemplate, WebError> {
     let today = Utc::now().date_naive();
     let overview = queries::list_series_overview(&state.pool, today).await?;
+    let watched_authors = queries::watched_author_keys(&state.pool).await?;
 
     Ok(SeriesTemplate {
         rows: overview
             .into_iter()
             .map(|row| {
                 let has_next = row.next_release_date.is_some();
+                let authors = row.authors.as_deref().map(fmt_authors).unwrap_or_default();
                 SeriesRow {
                     id: row.id,
-                    authors: row.authors.as_deref().map(fmt_authors).unwrap_or_default(),
+                    authors: authors.clone(),
+                    author_links: author_links(&authors, &watched_authors),
                     status: series_status_label(row.match_status, row.archived_at.is_some()),
                     ignored: row.match_status == MatchStatus::Ignored,
                     archived: row.archived_at.is_some(),
@@ -489,6 +722,7 @@ pub struct SeriesDetailTemplate {
     /// Currently matched Hardcover id, or the pending override id; prefills
     /// the change-match form.
     hardcover_id: String,
+    authors: Vec<AuthorLink>,
     released: Vec<BookRow>,
     upcoming: Vec<BookRow>,
 }
@@ -517,6 +751,8 @@ pub async fn series_detail(
     };
     let releases = queries::list_series_releases(&state.pool, id).await?;
     let watched = queries::watched_release_ids(&state.pool).await?;
+    let author_map = queries::authors_by_series(&state.pool).await?;
+    let watched_authors = queries::watched_author_keys(&state.pool).await?;
     let hardcover_id = match &series.hardcover_series_id {
         Some(id) => id.clone(),
         None => override_id(&state.pool, &series.abs_name).await?,
@@ -555,6 +791,7 @@ pub async fn series_detail(
         archived: series.archived_at.is_some(),
         hardcover_url: series_url(series.hardcover_slug.as_deref()),
         hardcover_id,
+        authors: series_author_links(&author_map, id, &watched_authors),
         abs_name: series.abs_name,
         released,
         upcoming,
@@ -632,6 +869,7 @@ pub struct UnmatchedTemplate {
 struct UnmatchedRow {
     id: i64,
     abs_name: String,
+    authors: Vec<AuthorLink>,
     status: &'static str,
     /// Override id already entered for this series; prefills the form.
     hardcover_id: String,
@@ -644,6 +882,8 @@ pub async fn unmatched(State(state): State<AppState>) -> Result<UnmatchedTemplat
     let mut series =
         queries::get_series_by_match_status(&state.pool, MatchStatus::Unmatched).await?;
     series.extend(queries::get_series_by_match_status(&state.pool, MatchStatus::Overridden).await?);
+    let author_map = queries::authors_by_series(&state.pool).await?;
+    let watched_authors = queries::watched_author_keys(&state.pool).await?;
 
     let mut rows = Vec::with_capacity(series.len());
     for series in series {
@@ -653,6 +893,7 @@ pub async fn unmatched(State(state): State<AppState>) -> Result<UnmatchedTemplat
         };
         rows.push(UnmatchedRow {
             id: series.id,
+            authors: series_author_links(&author_map, series.id, &watched_authors),
             status: match_status_label(series.match_status),
             abs_name: series.abs_name,
             hardcover_id,
@@ -1211,6 +1452,67 @@ pub async fn test_email(
     Ok(view.into_response())
 }
 
+/// `POST /settings/test-ntfy`: overlays the submitted form (so the user can
+/// test what they typed without saving first) and posts a fixed test message
+/// to the resulting ntfy topic. Nothing is written to disk. The enabled
+/// checkbox is not required.
+pub async fn test_ntfy(
+    State(state): State<AppState>,
+    Form(form): Form<SettingsForm>,
+) -> Result<Response, WebError> {
+    let mut config = config::load_file(&state.config_path)?;
+    apply_settings_form(&mut config, &form);
+
+    let ntfy = &config.notify.ntfy;
+    let problem = if ntfy.server.trim().is_empty() {
+        Some("ntfy server is required".to_string())
+    } else if ntfy.topic.trim().is_empty() {
+        Some("ntfy topic is required".to_string())
+    } else {
+        None
+    };
+
+    let (flash, errors) = if let Some(problem) = problem {
+        (
+            String::new(),
+            vec![format!("Test notification failed: {problem}")],
+        )
+    } else {
+        match reqwest::Url::parse(&ntfy.server) {
+            Ok(server) => {
+                let token = (!ntfy.token.trim().is_empty()).then(|| ntfy.token.clone());
+                let notifier =
+                    crate::notify::ntfy::NtfyNotifier::new(server, ntfy.topic.clone(), token);
+                match notifier.send_test().await {
+                    Ok(()) => (
+                        "Test notification sent. Check your ntfy topic.".to_string(),
+                        Vec::new(),
+                    ),
+                    Err(e) => (
+                        String::new(),
+                        vec![format!("Test notification failed: {e}")],
+                    ),
+                }
+            }
+            Err(e) => (
+                String::new(),
+                vec![format!(
+                    "Test notification failed: invalid ntfy server: {e}"
+                )],
+            ),
+        }
+    };
+
+    let view = settings_view(
+        &config,
+        &state.config_path.display().to_string(),
+        flash,
+        errors,
+        std::collections::HashSet::new(),
+    );
+    Ok(view.into_response())
+}
+
 /// Whole days from `today` until `release` (negative once past).
 fn days_until(today: NaiveDate, release: NaiveDate) -> i64 {
     (release - today).num_days()
@@ -1532,7 +1834,8 @@ to = ""
 
         let (_, body) = get_page(&app, "/watchlist").await;
 
-        let nav = &body[body.find("<nav>").unwrap()..body.find("</nav>").unwrap()];
+        let nav_start = body.find("<nav").expect("nav");
+        let nav = &body[nav_start..body[nav_start..].find("</nav>").unwrap() + nav_start];
         let order: Vec<&str> = nav
             .split("href=\"")
             .skip(1)
@@ -1543,6 +1846,7 @@ to = ""
             [
                 "/watchlist",
                 "/series",
+                "/authors",
                 "/upcoming",
                 "/new",
                 "/unmatched",
@@ -1919,11 +2223,131 @@ to = ""
             body.contains(r#"href="https://hardcover.app/series/the-wandering-inn""#),
             "{body}"
         );
-        assert!(body.contains("searchAuthor=pirateaba"), "{body}");
+        assert!(body.contains(r#"href="/authors/pirateaba""#), "{body}");
         assert!(
             body.contains(r#"href="https://www.audible.com/pd/B0UPCOMING1""#),
             "{body}"
         );
+    }
+
+    /// True when the visible page stars the pirateaba author link, or the
+    /// heading on the author page. The shared script also contains the star
+    /// markup, so only the document before the first script counts.
+    fn stars_pirateaba(body: &str) -> bool {
+        let visible = body.split("<script>").next().unwrap_or(body);
+        let compact: String = visible.split_whitespace().collect();
+        compact.contains(r#"Watchedauthor</span></span><ahref="/authors/pirateaba""#)
+            || compact.contains("Watchedauthor</span></span>pirateaba")
+    }
+
+    #[tokio::test]
+    async fn authors_page_watch_adds_a_star_on_upcoming_and_new() {
+        let (app, pool, _rx) = seeded_app().await;
+
+        let (unmatched_id,): (i64,) =
+            sqlx::query_as("SELECT id FROM series WHERE abs_name = 'Mother of Learning'")
+                .fetch_one(&pool)
+                .await
+                .expect("unmatched series");
+        upsert_owned_book(
+            &pool,
+            unmatched_id,
+            "item-unmatched",
+            "Arc 1",
+            None,
+            None,
+            None,
+            Some("pirateaba"),
+        )
+        .await
+        .expect("author on unmatched series");
+        let (series_id,): (i64,) =
+            sqlx::query_as("SELECT id FROM series WHERE abs_name = 'The Wandering Inn'")
+                .fetch_one(&pool)
+                .await
+                .expect("matched series");
+
+        let (status, body) = get_page(&app, "/authors").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("pirateaba"), "{body}");
+        assert!(body.contains(r#"href="/authors/pirateaba""#), "{body}");
+        assert!(body.contains(r#"action="/authors/watch""#), "{body}");
+
+        let response = post_form(&app, "/authors/watch", "author=pirateaba&back=/authors").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+        let (_, authors) = get_page(&app, "/authors").await;
+        assert!(
+            authors.contains(r#"action="/authors/unwatch""#),
+            "{authors}"
+        );
+
+        let release = release_id(&pool, "hc-b2").await;
+        post_form(
+            &app,
+            "/watch",
+            &format!("release_id={release}&remind_days=1&back=/upcoming"),
+        )
+        .await;
+
+        for path in [
+            "/series",
+            &format!("/series/{series_id}"),
+            "/upcoming",
+            "/new",
+            "/authors/pirateaba",
+            "/watchlist",
+            "/unmatched",
+        ] {
+            let (_, page) = get_page(&app, path).await;
+            assert!(stars_pirateaba(&page), "{path}: {page}");
+        }
+
+        post_form(&app, "/authors/unwatch", "author=pirateaba&back=/authors").await;
+        let (_, upcoming) = get_page(&app, "/upcoming").await;
+        assert!(!stars_pirateaba(&upcoming), "{upcoming}");
+        let (_, series) = get_page(&app, "/series").await;
+        assert!(!stars_pirateaba(&series), "{series}");
+    }
+
+    #[tokio::test]
+    async fn authors_page_watch_stays_on_the_page() {
+        let (app, _pool, _rx) = seeded_app().await;
+
+        let (status, body) = get_page(&app, "/authors").await;
+        assert_eq!(status, StatusCode::OK);
+        // The list stays put: the page intercepts the watch form instead of
+        // following the redirect that would jump back to the top.
+        assert!(body.contains("Could not update this author."), "{body}");
+        assert!(body.contains("applyAuthorWatch"), "{body}");
+
+        let (status, detail) = get_page(&app, "/authors/pirateaba").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(detail.contains("applyAuthorWatch"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn author_page_highlights_books_in_a_watched_series() {
+        let (app, pool, _rx) = seeded_app().await;
+
+        let (status, body) = get_page(&app, "/authors/pirateaba").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Book Two"), "{body}");
+        assert!(body.contains("Book One"), "{body}");
+        assert!(body.contains("Search on Audible"), "{body}");
+        assert!(!body.contains("Watched series"), "{body}");
+
+        let id = release_id(&pool, "hc-b2").await;
+        post_form(
+            &app,
+            "/watch",
+            &format!("release_id={id}&remind_days=1&back=/upcoming"),
+        )
+        .await;
+
+        let (_, body) = get_page(&app, "/authors/pirateaba").await;
+        assert!(body.contains("Watched series"), "{body}");
+        assert!(body.contains("row-watched"), "{body}");
     }
 
     #[tokio::test]
@@ -1937,7 +2361,7 @@ to = ""
         assert!(body.contains(r#"<dialog id="watch-dialog">"#), "{body}");
         assert!(body.contains("watch-open"), "{body}");
         // Dates render in a no-wrap cell so they stay on one line.
-        assert!(body.contains(r#"<td class="date">"#), "{body}");
+        assert!(body.contains(r#"class="date""#), "{body}");
     }
 
     #[tokio::test]
@@ -2061,7 +2485,11 @@ to = ""
         assert!(body.contains("Book Two"), "{body}");
         assert!(body.contains("The Wandering Inn"), "{body}");
         assert!(body.contains(r#"value="2""#), "{body}");
+        assert!(body.contains(r#"class="muted nowrap" data-label="When""#), "{body}");
+        assert!(body.contains(r#"class="inline nowrap""#), "{body}");
         assert!(body.contains(r#"action="/watch/remove""#), "{body}");
+        assert!(body.contains(r#"aria-label="Remove""#), "{body}");
+        assert!(!body.contains(">Remove</button>"), "{body}");
     }
 
     #[tokio::test]
@@ -2169,6 +2597,11 @@ to = ""
             body.contains("currently set; leave blank to keep"),
             "{body}"
         );
+        assert!(body.contains("https://hardcover.app/"), "{body}");
+        assert!(
+            body.contains(r#"formaction="/settings/test-ntfy""#),
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -2256,6 +2689,61 @@ to = ""
         assert_eq!(saved.check.interval_days, 7);
     }
 
+    #[tokio::test]
+    async fn test_ntfy_reports_missing_topic_without_saving() {
+        let (app, path) = settings_app().await;
+        let body = SETTINGS_FORM.replace("ntfy_server=&", "ntfy_server=https%3A%2F%2Fntfy.sh&");
+
+        let response = post_form(&app, "/settings/test-ntfy", &body).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8 body");
+        assert!(text.contains("ntfy topic is required"), "{text}");
+
+        let saved = crate::config::load_file(&path).expect("reload config");
+        assert_eq!(saved.check.interval_days, 7);
+        assert!(saved.notify.ntfy.server.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_ntfy_posts_and_reports_success() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/demo-topic"))
+            .and(header("Title", "book-release-tracker test"))
+            .and(header("Priority", "default"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (app, path) = settings_app().await;
+        let body = SETTINGS_FORM
+            .replace(
+                "ntfy_server=&",
+                &format!("ntfy_server={}&", percent_encode(&server.uri())),
+            )
+            .replace("ntfy_topic=&", "ntfy_topic=demo-topic&");
+        let response = post_form(&app, "/settings/test-ntfy", &body).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8 body");
+        assert!(text.contains("Test notification sent"), "{text}");
+
+        let saved = crate::config::load_file(&path).expect("reload config");
+        assert_eq!(saved.check.interval_days, 7);
+        assert!(saved.notify.ntfy.topic.is_empty());
+    }
+
     #[test]
     fn days_until_counts_whole_days() {
         let today = NaiveDate::from_ymd_opt(2026, 7, 21).unwrap();
@@ -2289,15 +2777,20 @@ to = ""
         assert_eq!(book_url(Some("B0ABC")), "https://www.audible.com/pd/B0ABC");
         assert_eq!(book_url(None), "");
 
-        let links = author_links("James S. A. Corey,Ann Leckie");
+        let watched = HashSet::from(["ann leckie".to_string()]);
+        let links = author_links("James S. A. Corey,Ann Leckie", &watched);
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].name, "James S. A. Corey");
+        assert!(!links[0].watched);
+        assert_eq!(links[0].url, "/authors/James%20S.%20A.%20Corey");
+        assert_eq!(links[1].name, "Ann Leckie");
+        assert!(links[1].watched);
+        assert_eq!(links[1].url, "/authors/Ann%20Leckie");
         assert_eq!(
-            links[0].url,
+            audible_author_url("James S. A. Corey"),
             "https://www.audible.com/search?searchAuthor=James+S.+A.+Corey"
         );
-        assert_eq!(links[1].name, "Ann Leckie");
-        assert!(author_links("").is_empty());
+        assert!(author_links("", &watched).is_empty());
     }
 
     #[test]
@@ -2603,7 +3096,7 @@ to = ""
         let (_, body) = get_page(&app, "/new").await;
 
         assert!(
-            body.contains(r#"<td class="muted nowrap">2 days ago</td>"#),
+            body.contains(r#"class="muted nowrap" data-label="When">2 days ago</td>"#),
             "{body}"
         );
     }

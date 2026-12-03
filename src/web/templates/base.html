@@ -8,195 +8,280 @@
   <style>
     :root {
       color-scheme: light dark;
-      /* Warm paper / ink palette; everything derives from these. */
-      --paper: light-dark(oklch(0.965 0.012 85), oklch(0.22 0.012 60));
-      --paper-raised: light-dark(oklch(0.985 0.008 90), oklch(0.26 0.014 60));
-      --ink: light-dark(oklch(0.28 0.02 55), oklch(0.92 0.015 85));
-      --ink-soft: light-dark(oklch(0.48 0.02 55), oklch(0.72 0.015 80));
-      --rule: light-dark(oklch(0.86 0.02 80), oklch(0.34 0.015 60));
-      --rule-strong: light-dark(oklch(0.55 0.03 60), oklch(0.6 0.02 70));
-      --accent: light-dark(oklch(0.5 0.13 40), oklch(0.72 0.12 45));
-      --ok: light-dark(oklch(0.5 0.12 150), oklch(0.75 0.13 150));
-      --warn: light-dark(oklch(0.6 0.13 80), oklch(0.8 0.13 85));
-      --bad: light-dark(oklch(0.5 0.16 25), oklch(0.7 0.16 25));
-      --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
-      --sans: "Avenir Next", "Segoe UI", system-ui, sans-serif;
+      /* shadcn default (neutral) theme, following the system light/dark setting. */
+      --radius: 0.625rem;
+      --background: light-dark(oklch(1 0 0), oklch(0.145 0 0));
+      --foreground: light-dark(oklch(0.145 0 0), oklch(0.985 0 0));
+      --card: light-dark(oklch(1 0 0), oklch(0.205 0 0));
+      --card-foreground: light-dark(oklch(0.145 0 0), oklch(0.985 0 0));
+      --primary: light-dark(oklch(0.205 0 0), oklch(0.922 0 0));
+      --primary-foreground: light-dark(oklch(0.985 0 0), oklch(0.205 0 0));
+      --secondary: light-dark(oklch(0.97 0 0), oklch(0.269 0 0));
+      --secondary-foreground: light-dark(oklch(0.205 0 0), oklch(0.985 0 0));
+      --muted: light-dark(oklch(0.97 0 0), oklch(0.269 0 0));
+      --muted-foreground: light-dark(oklch(0.556 0 0), oklch(0.708 0 0));
+      --accent: light-dark(oklch(0.97 0 0), oklch(0.269 0 0));
+      --accent-foreground: light-dark(oklch(0.205 0 0), oklch(0.985 0 0));
+      --destructive: light-dark(oklch(0.577 0.245 27.325), oklch(0.704 0.191 22.216));
+      --border: light-dark(oklch(0.922 0 0), oklch(1 0 0 / 10%));
+      --input: light-dark(oklch(0.922 0 0), oklch(1 0 0 / 15%));
+      --ring: light-dark(oklch(0.708 0 0), oklch(0.556 0 0));
+      --ok: light-dark(oklch(0.527 0.154 150.069), oklch(0.723 0.192 149.579));
+      --warn: light-dark(oklch(0.666 0.179 58.318), oklch(0.828 0.189 84.429));
+      --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      background: var(--paper);
-      color: var(--ink);
+      background: var(--background);
+      color: var(--foreground);
       font-family: var(--sans);
-      font-size: 0.95rem;
+      font-size: 0.875rem;
       line-height: 1.5;
     }
-    .page { max-width: 64rem; margin: 0 auto; padding: clamp(1rem, 4vw, 2.5rem) clamp(1rem, 3vw, 2rem) 4rem; }
+    .page { max-width: 64rem; margin: 0 auto; padding: clamp(1rem, 4vw, 2rem) clamp(1rem, 3vw, 1.5rem) 4rem; }
 
     header.masthead {
-      display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.4rem 1.6rem;
-      border-bottom: 3px double var(--rule-strong);
-      padding-bottom: 0.9rem; margin-bottom: 2rem;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 0.75rem; margin-bottom: 1.5rem;
     }
     .brand {
-      font-family: var(--serif); font-style: italic; font-weight: 600;
-      font-size: 1.35rem; color: var(--ink); text-decoration: none;
-      margin-right: auto; letter-spacing: 0.01em;
+      font-weight: 600; font-size: 0.95rem; color: var(--foreground);
+      text-decoration: none; margin-right: auto; letter-spacing: -0.01em;
     }
-    nav { display: flex; gap: 1.2rem; align-items: baseline; }
+    .brand:hover { color: var(--foreground); }
+    .nav-toggle { display: none; }
+    nav { display: flex; flex-wrap: wrap; gap: 0.15rem; align-items: center; }
     nav a {
-      color: var(--ink-soft); text-decoration: none;
-      font-size: 0.82rem; letter-spacing: 0.09em; text-transform: uppercase;
-      padding-bottom: 0.15rem; border-bottom: 2px solid transparent;
+      color: var(--muted-foreground); text-decoration: none;
+      font-size: 0.875rem; font-weight: 500;
+      padding: 0.4rem 0.7rem; border-radius: var(--radius);
     }
-    nav a:hover { color: var(--accent); }
-    nav a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); }
+    nav a:hover { background: var(--accent); color: var(--accent-foreground); }
+    nav a[aria-current="page"] { background: var(--muted); color: var(--foreground); }
 
     h1 {
-      font-family: var(--serif); font-weight: 600; font-size: clamp(1.6rem, 3.5vw, 2.1rem);
-      line-height: 1.15; margin: 0 0 0.35rem;
+      font-weight: 600; font-size: clamp(1.5rem, 3vw, 1.875rem);
+      letter-spacing: -0.025em; line-height: 1.2; margin: 0 0 0.35rem;
     }
-    .lede { color: var(--ink-soft); margin: 0 0 1.8rem; max-width: 46rem; }
-    h2 {
-      font-family: var(--serif); font-size: 1.15rem; font-weight: 600;
-      margin: 2.4rem 0 0.8rem;
+    .lede { color: var(--muted-foreground); margin: 0 0 1.5rem; max-width: 46rem; }
+    h2 { font-size: 1.05rem; font-weight: 600; margin: 2rem 0 0.75rem; }
+    a { color: inherit; }
+    p a, .lede a, .fieldset-note a {
+      text-decoration: underline; text-underline-offset: 3px;
+      text-decoration-color: var(--border);
     }
+    p a:hover, .lede a:hover, .fieldset-note a:hover { text-decoration-color: var(--foreground); }
 
     table { border-collapse: collapse; width: 100%; }
     th {
-      text-align: left; font-size: 0.72rem; font-weight: 600;
-      letter-spacing: 0.1em; text-transform: uppercase; color: var(--ink-soft);
-      padding: 0 0.7rem 0.45rem 0; border-bottom: 1px solid var(--rule-strong);
+      text-align: left; font-size: 0.75rem; font-weight: 500; color: var(--muted-foreground);
+      padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--border);
     }
     td {
-      padding: 0.55rem 0.7rem 0.55rem 0;
-      border-bottom: 1px solid var(--rule);
-      vertical-align: baseline;
+      padding: 0.65rem 0.75rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
       font-variant-numeric: tabular-nums;
     }
-    tr:hover > td { background: var(--paper-raised); }
-    /* Flagged rows: watched releases and ignored series. */
-    tr.row-watched > td { background: color-mix(in oklch, var(--accent) 12%, var(--paper)); }
-    tr.row-watched:hover > td { background: color-mix(in oklch, var(--accent) 18%, var(--paper)); }
-    tr.row-ignored > td { background: color-mix(in oklch, var(--ink-soft) 14%, var(--paper)); }
-    tr.row-ignored:hover > td { background: color-mix(in oklch, var(--ink-soft) 20%, var(--paper)); }
-    td.title-cell { font-family: var(--serif); font-size: 1.02rem; }
-    td.muted, .muted { color: var(--ink-soft); }
-    /* Dates like 2026-07-25 would otherwise wrap at the hyphens. */
+    tr:hover > td { background: color-mix(in oklch, var(--muted) 50%, transparent); }
+    tr.row-watched > td { background: color-mix(in oklch, var(--primary) 8%, var(--background)); }
+    tr.row-watched:hover > td { background: color-mix(in oklch, var(--primary) 12%, var(--background)); }
+    tr.row-ignored > td { background: color-mix(in oklch, var(--muted) 65%, var(--background)); color: var(--muted-foreground); }
+    tr.row-ignored:hover > td { background: color-mix(in oklch, var(--muted) 80%, var(--background)); }
+    td.title-cell { font-weight: 500; }
+    td.muted, .muted { color: var(--muted-foreground); }
     .date, .nowrap { white-space: nowrap; }
-    td a {
-      color: inherit; text-decoration: underline;
-      text-decoration-color: var(--rule-strong); text-underline-offset: 2px;
-    }
-    td a:hover { color: var(--accent); text-decoration-color: var(--accent); }
+    td a { text-decoration: underline; text-decoration-color: var(--border); text-underline-offset: 2px; }
+    td a:hover { text-decoration-color: var(--foreground); }
     .table-scroll { overflow-x: auto; }
 
-    .status { white-space: nowrap; font-size: 0.85rem; }
-    .status::before { content: "●"; font-size: 0.6rem; vertical-align: 0.12em; margin-right: 0.35rem; }
+    /* One line, clipped on an author boundary when the list would wrap. */
+    .authors-clip {
+      display: block; max-width: 16rem;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+
+    .star {
+      display: inline-flex; align-items: center; color: var(--foreground);
+      margin-right: 0.3rem; vertical-align: -0.15em;
+    }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+    }
+    .badge {
+      display: inline-flex; align-items: center; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--secondary);
+      color: var(--secondary-foreground); font-size: 0.75rem; font-weight: 500;
+      padding: 0.1rem 0.5rem; line-height: 1.4; white-space: nowrap;
+    }
+
+    .status { white-space: nowrap; font-size: 0.8125rem; }
+    .status::before { content: "●"; font-size: 0.55rem; vertical-align: 0.15em; margin-right: 0.35rem; }
     .status-ok::before, .status-matched::before { color: var(--ok); }
     .status-partial::before, .status-unmatched::before { color: var(--warn); }
-    .status-failed::before, .status-timed_out::before { color: var(--bad); }
-    .status-running::before, .status-overridden::before { color: var(--accent); }
-    .status-ignored, .status-archived { color: var(--ink-soft); }
-    .status-ignored::before, .status-archived::before { color: var(--rule-strong); }
+    .status-failed::before, .status-timed_out::before { color: var(--destructive); }
+    .status-running::before, .status-overridden::before { color: var(--foreground); }
+    .status-ignored, .status-archived { color: var(--muted-foreground); }
+    .status-ignored::before, .status-archived::before { color: var(--muted-foreground); }
 
     button {
-      font: inherit; font-size: 0.83rem; letter-spacing: 0.02em;
-      padding: 0.35rem 0.9rem; cursor: pointer; border-radius: 2px;
-      border: 1px solid var(--ink); background: var(--ink); color: var(--paper);
+      display: inline-flex; align-items: center; justify-content: center; gap: 0.35rem;
+      font: inherit; font-size: 0.875rem; font-weight: 500; line-height: 1.25;
+      min-height: 2.25rem; padding: 0.4rem 1rem; cursor: pointer;
+      border-radius: var(--radius); border: 1px solid transparent;
+      background: var(--primary); color: var(--primary-foreground);
+      white-space: nowrap;
     }
-    button:hover { background: var(--accent); border-color: var(--accent); }
-    button.ghost { background: transparent; color: var(--ink); }
-    button.ghost:hover { background: transparent; color: var(--accent); border-color: var(--accent); }
+    button:hover { background: color-mix(in oklch, var(--primary) 88%, transparent); }
+    button:focus-visible {
+      outline: none;
+      box-shadow: 0 0 0 3px color-mix(in oklch, var(--ring) 50%, transparent);
+    }
+    button.ghost {
+      background: var(--background); color: var(--foreground); border-color: var(--border);
+    }
+    button.ghost:hover { background: var(--accent); color: var(--accent-foreground); }
     button.quiet {
-      background: transparent; color: var(--ink-soft); border-color: var(--rule);
-      padding: 0.2rem 0.6rem; font-size: 0.78rem;
+      background: transparent; color: var(--muted-foreground); border-color: transparent;
+      min-height: 2rem; padding: 0.2rem 0.65rem; font-weight: 500;
     }
-    button.quiet:hover { color: var(--bad); border-color: var(--bad); background: transparent; }
+    button.quiet:hover { background: var(--accent); color: var(--foreground); }
+    button.icon { padding: 0.3rem; min-width: 2rem; }
 
-    input[type="text"], input[type="search"], input[type="number"] {
-      font: inherit; font-size: 0.88rem; color: var(--ink);
-      background: var(--paper-raised); border: 1px solid var(--rule);
-      border-radius: 2px; padding: 0.35rem 0.6rem;
+    input[type="text"], input[type="search"], input[type="number"],
+    input[type="password"], input[type="url"], select {
+      font: inherit; font-size: 0.875rem; color: var(--foreground);
+      background: transparent; border: 1px solid var(--input);
+      border-radius: var(--radius); min-height: 2.25rem; padding: 0.4rem 0.75rem;
     }
-    input[type="text"]:focus, input[type="search"]:focus, input[type="number"]:focus {
-      outline: none; border-color: var(--accent);
+    input[type="text"]:focus, input[type="search"]:focus, input[type="number"]:focus,
+    input[type="password"]:focus, input[type="url"]:focus, select:focus {
+      outline: none; border-color: var(--ring);
+      box-shadow: 0 0 0 3px color-mix(in oklch, var(--ring) 40%, transparent);
     }
-    input.days { width: 3.6rem; padding: 0.2rem 0.3rem; font-size: 0.8rem; }
+    input.days { width: 4rem; min-height: 2.25rem; padding: 0.2rem 0.45rem; }
     .filter-bar {
-      margin: 0 0 1.1rem;
-      display: flex; flex-wrap: wrap; gap: 0.5rem 1.4rem; align-items: center;
+      margin: 0 0 1rem;
+      display: flex; flex-wrap: wrap; gap: 0.5rem 0.75rem; align-items: center;
     }
     .filter-bar input[type="search"] { width: min(24rem, 100%); }
-    .filter-bar select { font-size: 0.82rem; }
     .filter-bar label.toggle {
-      font-size: 0.82rem; color: var(--ink-soft);
-      display: flex; gap: 0.4rem; align-items: center; cursor: pointer;
+      font-size: 0.875rem; color: var(--muted-foreground);
+      display: flex; gap: 0.45rem; align-items: center; cursor: pointer;
     }
 
-    .flash {
-      border-left: 3px solid var(--warn);
-      background: var(--paper-raised);
-      padding: 0.6rem 0.9rem; margin: 0 0 1.4rem;
+    .flash, .form-errors {
+      border: 1px solid var(--border); border-radius: var(--radius);
+      background: var(--card); padding: 0.7rem 0.9rem; margin: 0 0 1.25rem;
     }
-    .empty {
-      color: var(--ink-soft); font-style: italic; font-family: var(--serif);
-      padding: 1.4rem 0;
-    }
+    .flash { border-left: 3px solid var(--warn); }
+    .form-errors { border-left: 3px solid var(--destructive); }
+    .form-errors ul { margin: 0.4rem 0 0; padding-left: 1.2rem; }
+    .empty { color: var(--muted-foreground); padding: 1.25rem 0; }
     form.inline { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
-    form.inline label { font-size: 0.82rem; color: var(--ink-soft); white-space: nowrap; }
+    form.inline.nowrap { flex-wrap: nowrap; width: max-content; }
+    form.inline label { font-size: 0.8125rem; color: var(--muted-foreground); white-space: nowrap; }
+    th.fit, td.fit { width: 1%; white-space: nowrap; padding-left: 0.2rem; padding-right: 0.4rem; }
 
     .ledger {
-      display: flex; flex-wrap: wrap; gap: 0 2.2rem;
-      margin: 0 0 2rem; padding: 0.4rem 0 1.1rem;
-      border-bottom: 1px solid var(--rule);
+      display: flex; flex-wrap: wrap; gap: 0.75rem;
+      margin: 0 0 1.5rem;
     }
-    .ledger a { text-decoration: none; color: inherit; }
-    .ledger .figure {
-      font-family: var(--serif); font-size: 2rem; line-height: 1.1;
-      font-variant-numeric: tabular-nums;
+    .ledger a {
+      text-decoration: none; color: inherit;
+      border: 1px solid var(--border); border-radius: var(--radius);
+      background: var(--card); padding: 0.9rem 1.1rem; min-width: 7.5rem;
     }
+    .ledger a:hover { background: var(--accent); }
+    .ledger .figure { font-size: 1.6rem; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
     .ledger .label {
-      font-size: 0.72rem; letter-spacing: 0.1em; text-transform: uppercase;
-      color: var(--ink-soft);
+      font-size: 0.75rem; color: var(--muted-foreground); margin-top: 0.2rem;
     }
-    .ledger a:hover .figure { color: var(--accent); }
 
     .actions { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
 
     dialog {
-      background: var(--paper-raised); color: var(--ink);
-      border: 1px solid var(--rule-strong); border-radius: 3px;
-      padding: 1.2rem 1.4rem; max-width: 24rem;
+      background: var(--card); color: var(--card-foreground);
+      border: 1px solid var(--border); border-radius: calc(var(--radius) + 4px);
+      padding: 1.25rem; max-width: 26rem; width: calc(100% - 2rem);
+      box-shadow: 0 10px 30px rgb(0 0 0 / 0.18);
     }
-    dialog::backdrop { background: rgb(0 0 0 / 0.4); }
+    dialog::backdrop { background: rgb(0 0 0 / 0.5); }
+    dialog h2 { margin: 0 0 0.9rem; }
+    dialog .actions { margin-top: 1.1rem; }
 
-    /* Error toast: form posts that fail redirect back with ?error=. */
     #error-popover {
       inset: auto 1rem 1rem auto; margin: 0;
       max-width: min(26rem, calc(100vw - 2rem));
-      background: var(--paper-raised); color: var(--ink);
-      border: 1px solid var(--rule-strong); border-left: 4px solid var(--bad);
-      border-radius: 3px; padding: 0.75rem 0.9rem;
-      box-shadow: 0 6px 24px rgb(0 0 0 / 0.18);
+      background: var(--card); color: var(--card-foreground);
+      border: 1px solid var(--border); border-left: 4px solid var(--destructive);
+      border-radius: var(--radius); padding: 0.75rem 0.9rem;
+      box-shadow: 0 8px 24px rgb(0 0 0 / 0.16);
     }
     #error-popover .toast-row { display: flex; gap: 0.8rem; align-items: start; }
     #error-popover p { margin: 0; }
     #error-popover button {
-      border: 0; background: none; color: var(--ink-soft);
-      font-size: 1.1rem; line-height: 1; cursor: pointer; padding: 0;
+      border: 0; background: none; color: var(--muted-foreground);
+      min-height: 0; font-size: 1.1rem; line-height: 1; cursor: pointer; padding: 0;
     }
-    dialog h2 { margin: 0 0 0.9rem; }
-    dialog .actions { margin-top: 1.1rem; }
+    #error-popover button:hover { background: none; color: var(--foreground); }
+
+    code {
+      font-size: 0.85em; background: var(--muted); padding: 0.1rem 0.35rem;
+      border-radius: calc(var(--radius) - 4px);
+    }
+
+    @media (max-width: 640px) {
+      .brand { margin-right: 0; }
+      .nav-toggle { display: inline-flex; margin-left: auto; }
+      nav { display: none; flex-basis: 100%; flex-direction: column; align-items: stretch; gap: 0.15rem; }
+      nav.is-open { display: flex; }
+      nav a { min-height: 44px; display: flex; align-items: center; padding: 0.65rem 0.75rem; }
+      button, .filter-bar input, .filter-bar select, input[type="text"], input[type="search"],
+      input[type="number"], input[type="password"], input[type="url"], select { min-height: 44px; }
+      .filter-bar { flex-direction: column; align-items: stretch; }
+      .filter-bar input[type="search"], .filter-bar select { width: 100%; }
+
+      .table-scroll { overflow: visible; }
+      .table-scroll table, .table-scroll tbody, .table-scroll tr, .table-scroll td { display: block; width: auto; }
+      .table-scroll thead { display: none; }
+      .table-scroll tr {
+        border: 1px solid var(--border); border-radius: var(--radius);
+        margin: 0 0 0.75rem; padding: 0.4rem 0.9rem 0.7rem; background: var(--card);
+      }
+      .table-scroll tr[hidden] { display: none !important; }
+      .table-scroll td {
+        border: 0; padding: 0.4rem 0; text-align: left;
+      }
+      .table-scroll tr:hover > td,
+      .table-scroll tr.row-watched > td,
+      .table-scroll tr.row-watched:hover > td,
+      .table-scroll tr.row-ignored > td,
+      .table-scroll tr.row-ignored:hover > td { background: transparent; }
+      .table-scroll tr.row-watched { background: color-mix(in oklch, var(--primary) 8%, var(--card)); }
+      .table-scroll tr.row-ignored { background: var(--muted); }
+      .table-scroll td::before {
+        content: attr(data-label);
+        display: block; color: var(--muted-foreground);
+        font-size: 0.75rem; font-weight: 500; margin-bottom: 0.1rem;
+      }
+      .table-scroll td[data-label=""]::before { display: none; }
+      .authors-clip { max-width: 100%; }
+    }
   </style>
 </head>
 <body>
   <div class="page">
     <header class="masthead">
       <a class="brand" href="/">Book Release Tracker</a>
-      <nav>
+      <button type="button" class="ghost nav-toggle" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      <nav id="site-nav">
         <a href="/watchlist">Watchlist</a>
         <a href="/series">Series</a>
+        <a href="/authors">Authors</a>
         <a href="/upcoming">Upcoming</a>
         <a href="/new">New</a>
         <a href="/unmatched">Unmatched</a>
@@ -213,23 +298,124 @@
     </div>
   </div>
   <script>
+    const watchedAuthorStar = '<span class="star" title="Watched author"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 1.2 9.8 4.9l4.1.6-3 2.9.7 4.1L8 10.6 4.4 12.5l.7-4.1-3-2.9 4.1-.6z"/></svg><span class="sr-only">Watched author</span></span>';
+
+    // Shows the error toast. A second call replaces the message if it is
+    // already open.
+    function showError(message) {
+      const popover = document.getElementById("error-popover");
+      document.getElementById("error-popover-text").textContent = message;
+      if (popover.matches(":popover-open")) popover.hidePopover();
+      popover.showPopover();
+    }
+
     // Show ?error= as a popover, then drop it from the URL so a reload
     // doesn't repeat it.
     {
       const params = new URLSearchParams(location.search);
       const message = params.get("error");
       if (message) {
-        document.getElementById("error-popover-text").textContent = message;
-        document.getElementById("error-popover").showPopover();
+        showError(message);
         params.delete("error");
         const query = params.toString();
         history.replaceState(null, "", location.pathname + (query ? `?${query}` : "") + location.hash);
       }
     }
-    // Underline the nav link for the page being viewed.
-    for (const link of document.querySelectorAll("nav a")) {
-      if (link.getAttribute("href") === location.pathname) {
-        link.setAttribute("aria-current", "page");
+
+    // Watch or unwatch an author without navigating. A normal form submit
+    // reloads the authors list and the browser jumps back to the top.
+    function applyAuthorWatch(form, watching) {
+      form.action = watching ? "/authors/unwatch" : "/authors/watch";
+      const button = form.querySelector("button");
+      if (button) button.textContent = watching ? "Unwatch" : "Watch";
+
+      const row = form.closest("tr");
+      if (row) {
+        row.classList.toggle("row-watched", watching);
+        const cell = row.querySelector(".title-cell");
+        if (!cell) return;
+        const star = cell.querySelector(".star");
+        if (watching && !star) cell.insertAdjacentHTML("afterbegin", watchedAuthorStar);
+        if (!watching && star) star.remove();
+        return;
+      }
+
+      if (button) button.classList.toggle("ghost", watching);
+      const heading = document.querySelector("h1");
+      if (heading) {
+        const star = heading.querySelector(".star");
+        if (watching && !star) heading.insertAdjacentHTML("afterbegin", watchedAuthorStar);
+        if (!watching && star) star.remove();
+      }
+      const lede = document.querySelector("p.lede");
+      if (!lede) return;
+      const badge = lede.querySelector(".badge");
+      if (watching && !badge) {
+        lede.insertAdjacentHTML("afterbegin", '<span class="badge">Watching</span> ');
+      } else if (!watching && badge) {
+        badge.remove();
+      }
+    }
+
+    document.addEventListener("submit", (event) => {
+      const form = event.target;
+      if (!(form instanceof HTMLFormElement)) return;
+      let path = "";
+      try {
+        path = new URL(form.action, location.origin).pathname;
+      } catch {
+        return;
+      }
+      if (path !== "/authors/watch" && path !== "/authors/unwatch") return;
+      event.preventDefault();
+
+      const watching = path === "/authors/watch";
+      const button = form.querySelector("button");
+      if (button) button.disabled = true;
+
+      const author = new FormData(form).get("author");
+      if (typeof author !== "string" || author.trim() === "") {
+        showError("Author name is required.");
+        if (button) button.disabled = false;
+        return;
+      }
+
+      fetch(form.action, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(new FormData(form)),
+      }).then((response) => {
+        const error = new URL(response.url, location.origin).searchParams.get("error");
+        if (!response.ok || error) {
+          showError(error || "Could not update this author.");
+          return;
+        }
+        applyAuthorWatch(form, watching);
+      }).catch(() => {
+        showError("Could not update this author.");
+      }).finally(() => {
+        if (button) button.disabled = false;
+      });
+    });
+    // Mark the nav link for this page, including nested author and series URLs.
+    {
+      const path = location.pathname;
+      for (const link of document.querySelectorAll("nav a")) {
+        const href = link.getAttribute("href");
+        if (href && (path === href || path.startsWith(href + "/"))) {
+          link.setAttribute("aria-current", "page");
+        }
+      }
+    }
+    // Phone nav: the Menu button toggles the link list.
+    {
+      const toggle = document.querySelector(".nav-toggle");
+      const nav = document.getElementById("site-nav");
+      if (toggle && nav) {
+        toggle.addEventListener("click", () => {
+          const open = nav.classList.toggle("is-open");
+          toggle.setAttribute("aria-expanded", open ? "true" : "false");
+        });
       }
     }
     // Row visibility combines three inputs per table: the text filter

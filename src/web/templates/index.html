@@ -38,12 +38,12 @@
   <tbody>
   {% for run in runs %}
   <tr>
-    <td><span class="status status-{{ run.status }}">{{ run.status }}</span></td>
-    <td class="muted">{{ run.started_at }}</td>
-    <td class="muted">{{ run.finished_at }}</td>
-    <td>{{ run.series_checked }}</td>
-    <td>{{ run.events_found }}</td>
-    <td class="muted">{{ run.errors }}</td>
+    <td data-label="Status"><span class="status status-{{ run.status }}">{{ run.status }}</span></td>
+    <td class="muted" data-label="Started">{{ run.started_at }}</td>
+    <td class="muted" data-label="Finished">{{ run.finished_at }}</td>
+    <td data-label="Series">{{ run.series_checked }}</td>
+    <td data-label="Events">{{ run.events_found }}</td>
+    <td class="muted" data-label="Errors">{{ run.errors }}</td>
   </tr>
   {% endfor %}
   </tbody>

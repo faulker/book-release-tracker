@@ -44,7 +44,26 @@ impl Notifier for NtfyNotifier {
             ReleaseEvent::NewRelease(_) | ReleaseEvent::Reminder(_) => "high",
             ReleaseEvent::Upcoming(_) => "default",
         };
+        self.publish(&title, body, priority).await
+    }
+}
 
+impl NtfyNotifier {
+    /// Sends a fixed test message so the dashboard can verify the topic
+    /// without waiting for a real release.
+    pub async fn send_test(&self) -> Result<(), NotifyError> {
+        self.publish(
+            "book-release-tracker test",
+            "This is a test notification from book-release-tracker. \
+             If you received it, your ntfy settings work."
+                .to_string(),
+            "default",
+        )
+        .await
+    }
+
+    /// Posts one message to the configured topic.
+    async fn publish(&self, title: &str, body: String, priority: &str) -> Result<(), NotifyError> {
         let url = self
             .server
             .join(&self.topic)
@@ -53,7 +72,7 @@ impl Notifier for NtfyNotifier {
         let mut request = self
             .client
             .post(url)
-            .header("Title", sanitize_title(&title))
+            .header("Title", sanitize_title(title))
             .header("Tags", "books")
             .header("Priority", priority)
             .body(body);
@@ -224,5 +243,26 @@ mod tests {
                 assert!(msg.contains("boom"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn send_test_posts_a_fixed_message() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/my-topic"))
+            .and(header("Title", "book-release-tracker test"))
+            .and(header("Tags", "books"))
+            .and(header("Priority", "default"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let notifier =
+            NtfyNotifier::new(Url::parse(&server.uri()).unwrap(), "my-topic".into(), None);
+
+        let result = notifier.send_test().await;
+
+        assert!(result.is_ok(), "expected success, got {result:?}");
     }
 }
