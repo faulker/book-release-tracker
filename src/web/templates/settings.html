@@ -102,8 +102,8 @@
     </div>
     <div class="field">
       <label for="hc_language">Language</label>
-      <input type="text" id="hc_language" name="hc_language" value="{{ hc_language }}" maxlength="2">
-      <span class="hint">ISO 639-1 code, e.g. "en"; blank disables translation filtering.</span>
+      <input type="text" id="hc_language" name="hc_language" value="{{ hc_language }}" maxlength="8" placeholder="auto from library" aria-describedby="hc_language_help">
+      <span id="hc_language_help" class="hint">ISO 639-1 override (e.g. en). Leave empty to derive from the majority language tagged on your owned Audiobookshelf books; if none are tagged, language filtering is off.</span>
     </div>
   </fieldset>
 

@@ -16,6 +16,7 @@
   <select name="state" aria-label="Filter by status">
     <option value="all"{% if state == "all" %} selected{% endif %}>All series (incl. archived)</option>
     <option value="active"{% if state == "active" %} selected{% endif %}>Not ignored</option>
+    <option value="completed"{% if state == "completed" %} selected{% endif %}>Completed</option>
     <option value="ignored"{% if state == "ignored" %} selected{% endif %}>Ignored</option>
     <option value="archived"{% if state == "archived" %} selected{% endif %}>Archived</option>
   </select>
@@ -32,8 +33,8 @@
   </thead>
   <tbody>
   {% for row in rows %}
-  <tr{% if row.ignored || row.archived %} class="row-ignored"{% endif %}>
-    <td class="title-cell" data-label="Series"><a href="/series/{{ row.id }}">{{ row.abs_name }}</a></td>
+  <tr{% if row.ignored || row.archived %} class="row-ignored"{% elif row.completed %} class="row-completed"{% endif %}>
+    <td class="title-cell" data-label="Series"><a href="/series/{{ row.id }}">{{ row.abs_name }}</a>{% if row.completed %} <span class="status status-completed">completed</span>{% endif %}</td>
     <td class="authors muted" data-label="Author" title="{{ row.authors }}">
       <span class="authors-clip">{% for author in row.author_links %}{% if !loop.first %}, {% endif %}{% if author.watched %}{% include "star.html" %}{% endif %}<a href="{{ author.url }}">{{ author.name }}</a>{% endfor %}</span>
     </td>

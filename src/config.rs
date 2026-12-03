@@ -55,9 +55,10 @@ pub struct HardcoverConfig {
     pub token: String,
     pub min_request_interval_ms: u64,
     pub max_retries: u32,
-    /// ISO 639-1 code (e.g. "en"). When set, series books with editions only
-    /// in other languages (translations listed as separate books) are
-    /// filtered out. Empty = no filtering.
+    /// ISO 639-1 override (e.g. "en"). When empty, the check run derives the
+    /// filter from the majority `owned_books.language` tag synced from ABS.
+    /// When still unset after that, language filtering is disabled. Explicit
+    /// values always win over derivation.
     #[serde(default)]
     pub language: String,
 }
@@ -346,7 +347,7 @@ mod tests {
         assert!(config.check.run_timeout().is_some());
         assert_eq!(config.audiobookshelf.startup_timeout_secs, 300);
         assert_eq!(config.dashboard.bind, "127.0.0.1:8091");
-        assert_eq!(config.hardcover.language, "en");
+        assert_eq!(config.hardcover.language, "");
     }
 
     #[test]

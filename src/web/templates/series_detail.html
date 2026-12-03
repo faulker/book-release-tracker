@@ -12,11 +12,13 @@
 {% endif %}
 <p class="lede">
   <span class="status status-{{ status }}">{{ status }}</span>
+  {% if completed %}<span class="status status-completed">completed</span>{% endif %}
   {% if !hardcover_url.is_empty() %}
   &middot; <a href="{{ hardcover_url }}" target="_blank" rel="noopener">Hardcover page</a>
   {% endif %}
   {% if ignored %}&middot; Ignored series are skipped by every check.{% endif %}
   {% if archived %}&middot; No longer in Audiobookshelf, so its books were removed. Re-add it there and the next check restores it.{% endif %}
+  {% if completed %}&middot; Hardcover marks this series complete.{% endif %}
 </p>
 
 <h2>Hardcover match</h2>
@@ -46,6 +48,16 @@
       <a href="{{ row.book_url }}" target="_blank" rel="noopener">{{ row.title }}</a>
       {% else %}
       {{ row.title }}
+      {% endif %}
+      {% if !row.variants.is_empty() %}
+      <details class="variants">
+        <summary>{{ row.variants.len() }} collapsed variant{% if row.variants.len() != 1 %}s{% endif %}</summary>
+        <ul>
+          {% for variant in row.variants %}
+          <li><span class="muted">{{ variant.reason }}</span> · {{ variant.title }}{% if !variant.position.is_empty() %} (#{{ variant.position }}){% endif %}{% if !variant.release_date.is_empty() %} · <span class="date">{{ variant.release_date }}</span>{% endif %}</li>
+          {% endfor %}
+        </ul>
+      </details>
       {% endif %}
     </td>
     <td class="date" data-label="Release date">{{ row.release_date }}</td>
@@ -117,6 +129,16 @@
       <a href="{{ row.book_url }}" target="_blank" rel="noopener">{{ row.title }}</a>
       {% else %}
       {{ row.title }}
+      {% endif %}
+      {% if !row.variants.is_empty() %}
+      <details class="variants">
+        <summary>{{ row.variants.len() }} collapsed variant{% if row.variants.len() != 1 %}s{% endif %}</summary>
+        <ul>
+          {% for variant in row.variants %}
+          <li><span class="muted">{{ variant.reason }}</span> · {{ variant.title }}{% if !variant.position.is_empty() %} (#{{ variant.position }}){% endif %}{% if !variant.release_date.is_empty() %} · <span class="date">{{ variant.release_date }}</span>{% endif %}</li>
+          {% endfor %}
+        </ul>
+      </details>
       {% endif %}
     </td>
     <td class="date" data-label="Release date">{{ row.release_date }}</td>

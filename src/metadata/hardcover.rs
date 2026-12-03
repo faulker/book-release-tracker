@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use super::{MetadataError, MetadataSource, RemoteBook, SeriesCandidate};
+use super::{MetadataError, MetadataSource, RemoteBook, SeriesCandidate, SeriesMeta};
 
 /// Hardcover's production GraphQL endpoint.
 pub const DEFAULT_ENDPOINT: &str = "https://api.hardcover.app/v1/graphql";
@@ -242,6 +242,16 @@ impl MetadataSource for HardcoverClient {
     }
 
     async fn series_slug(&self, source_series_id: &str) -> Result<Option<String>, MetadataError> {
+        Ok(self
+            .series_meta(source_series_id)
+            .await?
+            .and_then(|meta| meta.slug))
+    }
+
+    async fn series_meta(
+        &self,
+        source_series_id: &str,
+    ) -> Result<Option<SeriesMeta>, MetadataError> {
         let series_id: i64 = source_series_id.parse().map_err(|_| {
             MetadataError::Api(format!("invalid Hardcover series id: {source_series_id:?}"))
         })?;
@@ -257,7 +267,10 @@ impl MetadataSource for HardcoverClient {
             }
         "#;
         let data: FindSeriesData = self.post_graphql(query, json!({ "id": series_id })).await?;
-        Ok(data.series.into_iter().next().and_then(|s| s.slug))
+        Ok(data.series.into_iter().next().map(|s| SeriesMeta {
+            slug: s.slug,
+            is_completed: s.is_completed.unwrap_or(false),
+        }))
     }
 
     async fn series_id_by_slug(&self, slug: &str) -> Result<Option<String>, MetadataError> {
@@ -313,12 +326,24 @@ impl MetadataSource for HardcoverClient {
             .book_series
             .into_iter()
             .filter(|row| self.book_matches_language(&row.book))
-            .map(|row| RemoteBook {
-                source_book_id: row.book.id.to_string(),
-                title: row.book.title,
-                position: row.position,
-                release_date: row.book.release_date,
-                asin: row.book.editions.into_iter().find_map(|e| e.asin),
+            .map(|row| {
+                let languages = row
+                    .book
+                    .language_editions
+                    .iter()
+                    .filter_map(|e| e.language.as_ref())
+                    .filter_map(|l| l.code2.as_ref())
+                    .map(|c| c.trim().to_ascii_lowercase())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                RemoteBook {
+                    source_book_id: row.book.id.to_string(),
+                    title: row.book.title,
+                    position: row.position,
+                    release_date: row.book.release_date,
+                    asin: row.book.editions.into_iter().find_map(|e| e.asin),
+                    languages,
+                }
             })
             .collect())
     }

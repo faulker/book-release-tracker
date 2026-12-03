@@ -99,6 +99,16 @@ impl MetadataSource for StubMetadata {
         Ok(Some("stub-series".into()))
     }
 
+    async fn series_meta(
+        &self,
+        _id: &str,
+    ) -> Result<Option<book_release_tracker::metadata::SeriesMeta>, MetadataError> {
+        Ok(Some(book_release_tracker::metadata::SeriesMeta {
+            slug: Some("stub-series".into()),
+            is_completed: false,
+        }))
+    }
+
     async fn series_id_by_slug(&self, _slug: &str) -> Result<Option<String>, MetadataError> {
         Ok(Some("900".into()))
     }
@@ -725,6 +735,7 @@ fn stub_books_with_asin() -> Vec<RemoteBook> {
             position: Some(1.0),
             release_date: NaiveDate::from_ymd_opt(2011, 6, 15),
             asin: None,
+            languages: Vec::new(),
         },
         RemoteBook {
             source_book_id: "1002".into(),
@@ -732,6 +743,7 @@ fn stub_books_with_asin() -> Vec<RemoteBook> {
             position: Some(2.0),
             release_date: NaiveDate::from_ymd_opt(2026, 7, 1),
             asin: Some("B005SCRR2A".into()),
+            languages: Vec::new(),
         },
     ]
 }

@@ -384,14 +384,14 @@ fn book_url(asin: Option<&str>) -> String {
 
 /// Splits SQL's comma-joined author list ("A,B") into display links, each
 /// pointing at that author's page in this app. A name is starred when its
-/// lowercased form is in `watched`.
+/// normalized author key is in `watched`.
 fn author_links(joined: &str, watched: &HashSet<String>) -> Vec<AuthorLink> {
     joined
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(|name| AuthorLink {
-            watched: watched.contains(&name.to_lowercase()),
+            watched: watched.contains(&crate::authors::normalize_author_key(name)),
             url: author_href(name),
             name: name.to_string(),
         })
@@ -680,7 +680,7 @@ pub async fn author_detail(
     let books = queries::author_books(&state.pool, &name).await?;
     let watched = queries::watched_author_keys(&state.pool)
         .await?
-        .contains(&name.to_lowercase());
+        .contains(&crate::authors::normalize_author_key(&name));
     let series_slugs: HashMap<i64, Option<String>> = queries::list_series(&state.pool)
         .await?
         .into_iter()
@@ -830,6 +830,8 @@ struct SeriesRow {
     ignored: bool,
     /// No longer listed in ABS; hidden unless the archived filter is chosen.
     archived: bool,
+    /// Hardcover marks the series complete; de-emphasized on the list.
+    completed: bool,
     next_title: String,
     next_date: String,
     next_when: String,
@@ -885,6 +887,7 @@ pub async fn series(
                     status: series_status_label(row.match_status, row.archived_at.is_some()),
                     ignored: row.match_status == MatchStatus::Ignored,
                     archived: row.archived_at.is_some(),
+                    completed: row.is_completed,
                     next_title: if has_next {
                         row.next_title.unwrap_or_default()
                     } else {
@@ -924,6 +927,7 @@ pub struct SeriesDetailTemplate {
     status: &'static str,
     ignored: bool,
     archived: bool,
+    completed: bool,
     /// Hardcover series page; empty when no slug is stored.
     hardcover_url: String,
     /// Currently matched Hardcover id, or the pending override id; prefills
@@ -934,7 +938,8 @@ pub struct SeriesDetailTemplate {
     upcoming: Vec<BookRow>,
 }
 
-/// One book on the series detail page.
+/// One primary book on the series detail page, optionally with collapsed
+/// variants (translations / editions / box sets) nested underneath.
 struct BookRow {
     id: i64,
     title: String,
@@ -945,6 +950,15 @@ struct BookRow {
     when: String,
     owned: bool,
     watched: bool,
+    variants: Vec<VariantRow>,
+}
+
+/// A collapsed variant shown under a primary book on series detail.
+struct VariantRow {
+    title: String,
+    position: String,
+    release_date: String,
+    reason: String,
 }
 
 /// `GET /series/{id}`: one series' released and upcoming books. 404 for an
@@ -984,15 +998,50 @@ pub async fn series_detail(
         )
     });
 
-    let to_row = |release: KnownRelease| BookRow {
-        id: release.id,
-        title: release.title,
-        book_url: book_url(release.asin.as_deref()),
-        position: fmt_position(release.position),
-        release_date: fmt_release_date(release.release_date),
-        when: fmt_when(today, release.release_date),
-        owned: release.status == ReleaseStatus::Owned,
-        watched: watched.contains(&release.id),
+    let group_rows = |books: Vec<KnownRelease>| -> Vec<BookRow> {
+        let mut variants_by_primary: HashMap<String, Vec<KnownRelease>> = HashMap::new();
+        let mut primaries = Vec::new();
+        for book in books {
+            match book.primary_source_book_id.clone() {
+                Some(primary_id) => {
+                    variants_by_primary
+                        .entry(primary_id)
+                        .or_default()
+                        .push(book);
+                }
+                None => primaries.push(book),
+            }
+        }
+        primaries
+            .into_iter()
+            .map(|release| {
+                let variants = variants_by_primary
+                    .remove(&release.source_book_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|variant| VariantRow {
+                        title: variant.title,
+                        position: fmt_position(variant.position),
+                        release_date: fmt_release_date(variant.release_date),
+                        reason: variant
+                            .collapse_reason
+                            .unwrap_or_else(|| "variant".to_string())
+                            .replace('_', " "),
+                    })
+                    .collect();
+                BookRow {
+                    id: release.id,
+                    title: release.title,
+                    book_url: book_url(release.asin.as_deref()),
+                    position: fmt_position(release.position),
+                    release_date: fmt_release_date(release.release_date),
+                    when: fmt_when(today, release.release_date),
+                    owned: release.status == ReleaseStatus::Owned,
+                    watched: watched.contains(&release.id),
+                    variants,
+                }
+            })
+            .collect()
     };
 
     Ok(SeriesDetailTemplate {
@@ -1000,12 +1049,13 @@ pub async fn series_detail(
         status: series_status_label(series.match_status, series.archived_at.is_some()),
         ignored: series.match_status == MatchStatus::Ignored,
         archived: series.archived_at.is_some(),
+        completed: series.is_completed,
         hardcover_url: hardcover_series_url(series.hardcover_slug.as_deref()),
         hardcover_id,
         authors: series_author_links(&author_map, id, &watched_authors),
         abs_name: series.abs_name,
-        released: released_books.into_iter().map(to_row).collect(),
-        upcoming: upcoming_books.into_iter().map(to_row).collect(),
+        released: group_rows(released_books),
+        upcoming: group_rows(upcoming_books),
     }
     .into_response())
 }
@@ -1061,7 +1111,8 @@ pub async fn set_ignore(
     };
     for series in queries::list_series(&state.pool).await? {
         if normalize_series_name(&series.abs_name) == normalized {
-            queries::set_series_match(&state.pool, series.id, None, None, None, status).await?;
+            queries::set_series_match(&state.pool, series.id, None, None, None, status, None)
+                .await?;
         }
     }
 
@@ -1245,6 +1296,7 @@ pub async fn save_override(
                 None,
                 None,
                 MatchStatus::Unmatched,
+                None,
             )
             .await?;
             affected.push(series.id);
@@ -1915,6 +1967,7 @@ mod tests {
             Some("The Wandering Inn"),
             Some("the-wandering-inn"),
             MatchStatus::Matched,
+            None,
         )
         .await
         .expect("mark matched");
@@ -1927,6 +1980,7 @@ mod tests {
             None,
             None,
             Some("pirateaba"),
+            None,
         )
         .await
         .expect("seed owned book");
@@ -1943,6 +1997,8 @@ mod tests {
             Some(today + ChronoDuration::days(3)),
             ReleaseStatus::Upcoming,
             Some("B0UPCOMING1"),
+            None,
+            None,
         )
         .await
         .expect("seed upcoming release");
@@ -1954,6 +2010,8 @@ mod tests {
             Some(1.0),
             Some(today - ChronoDuration::days(2)),
             ReleaseStatus::Released,
+            None,
+            None,
             None,
         )
         .await
@@ -2194,6 +2252,7 @@ to = ""
             None,
             None,
             MatchStatus::Overridden,
+            None,
         )
         .await
         .expect("mark overridden");
@@ -2564,6 +2623,7 @@ to = ""
             None,
             None,
             Some("pirateaba"),
+            None,
         )
         .await
         .expect("author on unmatched series");
@@ -2856,6 +2916,8 @@ to = ""
             Some(10.0),
             Some(today + ChronoDuration::days(120)),
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -3241,6 +3303,7 @@ to = ""
                     position: Some(1.0),
                     release_date: NaiveDate::from_ymd_opt(2999, 1, 1),
                     asin: None,
+                    languages: Vec::new(),
                 }]),
                 "500" => Err(crate::metadata::MetadataError::Api("boom".to_string())),
                 _ => Ok(Vec::new()),
@@ -3251,6 +3314,13 @@ to = ""
             &self,
             _id: &str,
         ) -> Result<Option<String>, crate::metadata::MetadataError> {
+            Ok(None)
+        }
+
+        async fn series_meta(
+            &self,
+            _id: &str,
+        ) -> Result<Option<crate::metadata::SeriesMeta>, crate::metadata::MetadataError> {
             Ok(None)
         }
 
@@ -3465,15 +3535,24 @@ to = ""
             None,
             None,
             MatchStatus::Overridden,
+            None,
         )
         .await
         .expect("mark overridden");
         let ignored = upsert_series(&pool, "abs-4", "Hidden Saga", false)
             .await
             .expect("seed series");
-        set_series_match(&pool, ignored.id, None, None, None, MatchStatus::Ignored)
-            .await
-            .expect("mark ignored");
+        set_series_match(
+            &pool,
+            ignored.id,
+            None,
+            None,
+            None,
+            MatchStatus::Ignored,
+            None,
+        )
+        .await
+        .expect("mark ignored");
 
         let (status, body) = get_page(&app, "/unmatched").await;
 
@@ -3486,7 +3565,7 @@ to = ""
     #[tokio::test]
     async fn ignored_series_are_hidden_from_upcoming_and_new() {
         let (app, pool, _rx) = seeded_app().await;
-        set_series_match(&pool, 1, None, None, None, MatchStatus::Ignored)
+        set_series_match(&pool, 1, None, None, None, MatchStatus::Ignored, None)
             .await
             .expect("mark ignored");
 
@@ -3537,6 +3616,8 @@ to = ""
             Some(NaiveDate::from_ymd_opt(13, 1, 1).unwrap()),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("seed bogus");
@@ -3562,6 +3643,8 @@ to = ""
             Some(today + ChronoDuration::days(1)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("seed sooner upcoming");
@@ -3573,6 +3656,8 @@ to = ""
             Some(3.0),
             Some(today + ChronoDuration::days(10)),
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await

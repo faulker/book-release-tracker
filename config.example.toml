@@ -13,9 +13,10 @@ startup_timeout_secs = 300       # daemon mode: wait up to this long for ABS to
 token = ""                       # or env BRT_HARDCOVER_TOKEN
 min_request_interval_ms = 1100   # client-side throttle
 max_retries = 3                  # 429/5xx exponential backoff
-language = "en"                  # ISO 639-1; drops series books whose editions
-                                 # are all in other languages (translations).
-                                 # "" disables the filter.
+language = ""                    # ISO 639-1 override (e.g. "en"). Empty = auto:
+                                 # derive from the majority language tagged on
+                                 # owned Audiobookshelf books. If none are
+                                 # tagged, filtering is off. Explicit values win.
 
 [audnexus]
 enabled = true

@@ -68,18 +68,20 @@ pub async fn upsert_owned_book(
     asin: Option<&str>,
     isbn: Option<&str>,
     author: Option<&str>,
+    language: Option<&str>,
 ) -> Result<OwnedBook, QueryError> {
     let book = sqlx::query_as::<_, OwnedBook>(
         r#"
-        INSERT INTO owned_books (series_id, abs_item_id, title, sequence, asin, isbn, author)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO owned_books (series_id, abs_item_id, title, sequence, asin, isbn, author, language)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(abs_item_id) DO UPDATE SET
             series_id = excluded.series_id,
             title = excluded.title,
             sequence = excluded.sequence,
             asin = excluded.asin,
             isbn = excluded.isbn,
-            author = excluded.author
+            author = excluded.author,
+            language = excluded.language
         RETURNING *
         "#,
     )
@@ -90,10 +92,31 @@ pub async fn upsert_owned_book(
     .bind(asin)
     .bind(isbn)
     .bind(author)
+    .bind(language)
     .fetch_one(pool)
     .await?;
 
     Ok(book)
+}
+
+/// Most common language tag among owned books (trimmed, lowercased). Used
+/// when Settings leaves Hardcover language empty (auto-derive from the
+/// library). Returns `None` when no owned book has a language set.
+pub async fn majority_owned_language(pool: &SqlitePool) -> Result<Option<String>, QueryError> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT lower(trim(language)) AS lang, COUNT(*) AS n
+        FROM owned_books
+        WHERE language IS NOT NULL AND trim(language) != ''
+        GROUP BY lang
+        ORDER BY n DESC, lang ASC
+        LIMIT 1
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows.into_iter().next().map(|(lang, _)| lang))
 }
 
 /// All active (non-archived) series with the given `match_status`, e.g.
@@ -154,7 +177,8 @@ pub async fn list_series(pool: &SqlitePool) -> Result<Vec<Series>, QueryError> {
 }
 
 /// Records the outcome of matching a series against Hardcover (or an
-/// override/ignore decision) and stamps `last_checked_at`.
+/// override/ignore decision) and stamps `last_checked_at`. When
+/// `is_completed` is `Some`, Hardcover's completion flag is stored too.
 pub async fn set_series_match(
     pool: &SqlitePool,
     series_id: i64,
@@ -162,6 +186,7 @@ pub async fn set_series_match(
     hardcover_name: Option<&str>,
     hardcover_slug: Option<&str>,
     match_status: MatchStatus,
+    is_completed: Option<bool>,
 ) -> Result<(), QueryError> {
     sqlx::query(
         r#"
@@ -170,6 +195,7 @@ pub async fn set_series_match(
             hardcover_name = ?,
             hardcover_slug = ?,
             match_status = ?,
+            is_completed = COALESCE(?, is_completed),
             last_checked_at = ?
         WHERE id = ?
         "#,
@@ -178,6 +204,7 @@ pub async fn set_series_match(
     .bind(hardcover_name)
     .bind(hardcover_slug)
     .bind(match_status)
+    .bind(is_completed)
     .bind(Utc::now())
     .bind(series_id)
     .execute(pool)
@@ -205,12 +232,15 @@ pub async fn upsert_known_release(
     release_date: Option<NaiveDate>,
     status: super::models::ReleaseStatus,
     asin: Option<&str>,
+    primary_source_book_id: Option<&str>,
+    collapse_reason: Option<&str>,
 ) -> Result<KnownRelease, QueryError> {
     let release = sqlx::query_as::<_, KnownRelease>(
         r#"
         INSERT INTO known_releases (
             series_id, source_book_id, title, position, release_date, status, asin,
-            first_seen_at, upcoming_notified_at, released_notified_at
+            first_seen_at, upcoming_notified_at, released_notified_at,
+            primary_source_book_id, collapse_reason
         )
         VALUES (
             ?, ?, ?, ?, ?, ?, ?, ?,
@@ -219,14 +249,17 @@ pub async fn upsert_known_release(
               ORDER BY upcoming_notified_at LIMIT 1),
             (SELECT released_notified_at FROM known_releases
               WHERE source_book_id = ? AND released_notified_at IS NOT NULL
-              ORDER BY released_notified_at LIMIT 1)
+              ORDER BY released_notified_at LIMIT 1),
+            ?, ?
         )
         ON CONFLICT(series_id, source_book_id) DO UPDATE SET
             title = excluded.title,
             position = excluded.position,
             release_date = excluded.release_date,
             status = excluded.status,
-            asin = excluded.asin
+            asin = excluded.asin,
+            primary_source_book_id = excluded.primary_source_book_id,
+            collapse_reason = excluded.collapse_reason
         RETURNING *
         "#,
     )
@@ -240,6 +273,8 @@ pub async fn upsert_known_release(
     .bind(Utc::now())
     .bind(source_book_id)
     .bind(source_book_id)
+    .bind(primary_source_book_id)
+    .bind(collapse_reason)
     .fetch_one(pool)
     .await?;
 
@@ -527,16 +562,20 @@ pub async fn recent_check_runs(pool: &SqlitePool, limit: i64) -> Result<Vec<Chec
 /// not notify again, but those books stay off this list until the series is
 /// back.
 pub async fn list_upcoming_releases(pool: &SqlitePool) -> Result<Vec<KnownRelease>, QueryError> {
-    let rows = sqlx::query_as::<_, KnownRelease>(
+    let rows = sqlx::query_as::<_, KnownRelease>(&format!(
         r#"
         SELECT kr.* FROM known_releases kr
         JOIN series s ON s.id = kr.series_id
         WHERE kr.status = 'upcoming'
           AND s.match_status != 'ignored'
           AND s.archived_at IS NULL
+          AND ({primary})
+          AND ({dedupe})
         ORDER BY kr.release_date IS NULL, kr.release_date ASC
         "#,
-    )
+        primary = PRIMARY_ONLY_SQL,
+        dedupe = cross_series_dedupe_sql("upcoming"),
+    ))
     .fetch_all(pool)
     .await?;
 
@@ -546,16 +585,20 @@ pub async fn list_upcoming_releases(pool: &SqlitePool) -> Result<Vec<KnownReleas
 /// Releases with `status = 'released'`, newest first (`GET /new`).
 /// Releases of ignored or archived series are left out.
 pub async fn list_new_releases(pool: &SqlitePool) -> Result<Vec<KnownRelease>, QueryError> {
-    let rows = sqlx::query_as::<_, KnownRelease>(
+    let rows = sqlx::query_as::<_, KnownRelease>(&format!(
         r#"
         SELECT kr.* FROM known_releases kr
         JOIN series s ON s.id = kr.series_id
         WHERE kr.status = 'released'
           AND s.match_status != 'ignored'
           AND s.archived_at IS NULL
+          AND ({primary})
+          AND ({dedupe})
         ORDER BY kr.release_date DESC
         "#,
-    )
+        primary = PRIMARY_ONLY_SQL,
+        dedupe = cross_series_dedupe_sql("released"),
+    ))
     .fetch_all(pool)
     .await?;
 
@@ -566,6 +609,28 @@ pub async fn list_new_releases(pool: &SqlitePool) -> Result<Vec<KnownRelease>, Q
 /// Matches the dashboard's display floor for bogus Hardcover dates.
 const PLAUSIBLE_DATE_SQL: &str =
     "kr.release_date IS NOT NULL AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000";
+
+/// List pages only show collapse primaries (variants expand on series detail).
+const PRIMARY_ONLY_SQL: &str = "kr.primary_source_book_id IS NULL";
+
+/// One list row per Hardcover book across overlapping tracked series: keep the
+/// lowest `known_releases.id` among matching primary rows (stable identity).
+fn cross_series_dedupe_sql(status: &str) -> String {
+    format!(
+        r#"kr.id = (
+            SELECT krx.id FROM known_releases krx
+            JOIN series sx ON sx.id = krx.series_id
+            WHERE krx.source_book_id = kr.source_book_id
+              AND krx.primary_source_book_id IS NULL
+              AND krx.status = '{status}'
+              AND sx.match_status != 'ignored'
+              AND sx.archived_at IS NULL
+            ORDER BY krx.id ASC
+            LIMIT 1
+        )"#,
+        status = status
+    )
+}
 
 /// Paginated upcoming releases for the dashboard. When `window_all` is false,
 /// only books releasing within `today..=today+window_days` are included, plus
@@ -604,6 +669,8 @@ pub async fn list_upcoming_releases_page(
         WHERE kr.status = 'upcoming'
           AND s.match_status != 'ignored'
           AND s.archived_at IS NULL
+          AND ({primary})
+          AND ({dedupe})
           AND (
             ?1
             OR (({plausible}) AND kr.release_date >= ?2 AND kr.release_date <= ?3)
@@ -621,7 +688,9 @@ pub async fn list_upcoming_releases_page(
             OR (?6 = 'unwatched' AND w.known_release_id IS NULL)
           )
         "#,
-        plausible = PLAUSIBLE_DATE_SQL
+        plausible = PLAUSIBLE_DATE_SQL,
+        primary = PRIMARY_ONLY_SQL,
+        dedupe = cross_series_dedupe_sql("upcoming"),
     ))
     .bind(window_all)
     .bind(today)
@@ -644,6 +713,8 @@ pub async fn list_upcoming_releases_page(
         WHERE kr.status = 'upcoming'
           AND s.match_status != 'ignored'
           AND s.archived_at IS NULL
+          AND ({primary})
+          AND ({dedupe})
           AND (
             ?1
             OR (({plausible}) AND kr.release_date >= ?2 AND kr.release_date <= ?3)
@@ -665,7 +736,9 @@ pub async fn list_upcoming_releases_page(
                  kr.title COLLATE NOCASE
         LIMIT ?7 OFFSET ?8
         "#,
-        plausible = PLAUSIBLE_DATE_SQL
+        plausible = PLAUSIBLE_DATE_SQL,
+        primary = PRIMARY_ONLY_SQL,
+        dedupe = cross_series_dedupe_sql("upcoming"),
     ))
     .bind(window_all)
     .bind(today)
@@ -709,6 +782,8 @@ pub async fn list_new_releases_page(
         WHERE kr.status = 'released'
           AND s.match_status != 'ignored'
           AND s.archived_at IS NULL
+          AND ({primary})
+          AND ({dedupe})
           AND (
             ?1
             OR (({plausible}) AND kr.release_date >= ?2 AND kr.release_date <= ?3)
@@ -721,7 +796,9 @@ pub async fn list_new_releases_page(
             OR IFNULL(a.authors, '') LIKE ?5 ESCAPE '\'
           )
         "#,
-        plausible = PLAUSIBLE_DATE_SQL
+        plausible = PLAUSIBLE_DATE_SQL,
+        primary = PRIMARY_ONLY_SQL,
+        dedupe = cross_series_dedupe_sql("released"),
     ))
     .bind(window_all)
     .bind(since)
@@ -742,6 +819,8 @@ pub async fn list_new_releases_page(
         WHERE kr.status = 'released'
           AND s.match_status != 'ignored'
           AND s.archived_at IS NULL
+          AND ({primary})
+          AND ({dedupe})
           AND (
             ?1
             OR (({plausible}) AND kr.release_date >= ?2 AND kr.release_date <= ?3)
@@ -758,7 +837,9 @@ pub async fn list_new_releases_page(
                  kr.title COLLATE NOCASE
         LIMIT ?6 OFFSET ?7
         "#,
-        plausible = PLAUSIBLE_DATE_SQL
+        plausible = PLAUSIBLE_DATE_SQL,
+        primary = PRIMARY_ONLY_SQL,
+        dedupe = cross_series_dedupe_sql("released"),
     ))
     .bind(window_all)
     .bind(since)
@@ -948,6 +1029,8 @@ pub async fn latest_completed_check_run(
 pub enum SeriesStateFilter {
     /// Default: not ignored and not archived.
     Active,
+    /// Active series Hardcover marks completed.
+    Completed,
     Ignored,
     Archived,
     /// Every series, including ignored and archived.
@@ -959,6 +1042,7 @@ impl SeriesStateFilter {
         match raw.map(str::trim) {
             Some("ignored") => Self::Ignored,
             Some("archived") => Self::Archived,
+            Some("completed") => Self::Completed,
             Some("") | Some("all") => Self::All,
             // Absent or "active" (and anything unknown) keeps the historical
             // default: hide ignored/archived unless asked.
@@ -969,6 +1053,7 @@ impl SeriesStateFilter {
     pub fn as_query_value(self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::Completed => "completed",
             Self::Ignored => "ignored",
             Self::Archived => "archived",
             Self::All => "all",
@@ -992,19 +1077,24 @@ pub async fn list_series_overview(
             s.abs_name,
             s.match_status,
             s.archived_at,
+            s.is_completed,
             (SELECT GROUP_CONCAT(DISTINCT ob.author)
                FROM owned_books ob
               WHERE ob.series_id = s.id AND ob.author IS NOT NULL) AS authors,
             (SELECT kr.title FROM known_releases kr
               WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                AND kr.primary_source_book_id IS NULL
                 AND kr.release_date IS NOT NULL AND kr.release_date > ?1
               ORDER BY kr.release_date ASC LIMIT 1) AS next_title,
             (SELECT kr.release_date FROM known_releases kr
               WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                AND kr.primary_source_book_id IS NULL
                 AND kr.release_date IS NOT NULL AND kr.release_date > ?1
               ORDER BY kr.release_date ASC LIMIT 1) AS next_release_date,
             (SELECT MAX(kr.release_date) FROM known_releases kr
-              WHERE kr.series_id = s.id AND kr.release_date <= ?1) AS last_release_date
+              WHERE kr.series_id = s.id
+                AND kr.primary_source_book_id IS NULL
+                AND kr.release_date <= ?1) AS last_release_date
         FROM series s
         ORDER BY next_release_date IS NULL, next_release_date ASC,
                  s.abs_name COLLATE NOCASE
@@ -1040,23 +1130,27 @@ pub async fn list_series_overview_page(
             s.abs_name,
             s.match_status,
             s.archived_at,
+            s.is_completed,
             (SELECT GROUP_CONCAT(DISTINCT ob.author)
                FROM owned_books ob
               WHERE ob.series_id = s.id AND ob.author IS NOT NULL) AS authors,
             (SELECT kr.title FROM known_releases kr
               WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                AND kr.primary_source_book_id IS NULL
                 AND kr.release_date IS NOT NULL
                 AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
                 AND kr.release_date > ?1
               ORDER BY kr.release_date ASC LIMIT 1) AS next_title,
             (SELECT kr.release_date FROM known_releases kr
               WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                AND kr.primary_source_book_id IS NULL
                 AND kr.release_date IS NOT NULL
                 AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
                 AND kr.release_date > ?1
               ORDER BY kr.release_date ASC LIMIT 1) AS next_release_date,
             (SELECT MAX(kr.release_date) FROM known_releases kr
               WHERE kr.series_id = s.id
+                AND kr.primary_source_book_id IS NULL
                 AND kr.release_date IS NOT NULL
                 AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
                 AND kr.release_date <= ?1) AS last_release_date
@@ -1067,6 +1161,7 @@ pub async fn list_series_overview_page(
         WHERE (
             (?2 = 'all')
             OR (?2 = 'active' AND s.match_status != 'ignored' AND s.archived_at IS NULL)
+            OR (?2 = 'completed' AND s.is_completed = 1 AND s.match_status != 'ignored' AND s.archived_at IS NULL)
             OR (?2 = 'ignored' AND s.match_status = 'ignored' AND s.archived_at IS NULL)
             OR (?2 = 'archived' AND s.archived_at IS NOT NULL)
           )
@@ -1075,6 +1170,7 @@ pub async fn list_series_overview_page(
             OR EXISTS (
               SELECT 1 FROM known_releases kr
               WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                AND kr.primary_source_book_id IS NULL
                 AND kr.release_date IS NOT NULL
                 AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
                 AND kr.release_date > ?1
@@ -1089,6 +1185,7 @@ pub async fn list_series_overview_page(
                 LIKE ?5 ESCAPE '\'
             OR IFNULL((SELECT kr.title FROM known_releases kr
                         WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                          AND kr.primary_source_book_id IS NULL
                           AND kr.release_date IS NOT NULL
                           AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
                           AND kr.release_date > ?1
@@ -1169,12 +1266,7 @@ pub async fn authors_by_series(
 
 /// Splits a comma-joined author string the same way the dashboard column does.
 fn split_author_names(joined: &str) -> Vec<String> {
-    joined
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .collect()
+    crate::authors::split_author_names(joined)
 }
 
 /// Distinct authors across owned books, with how many series each appears in
@@ -1213,15 +1305,20 @@ pub async fn list_authors_page(
         std::collections::HashMap::new();
     for (series_id, author) in rows {
         for name in split_author_names(&author) {
+            let key = crate::authors::normalize_author_key(&name);
+            if key.is_empty() {
+                continue;
+            }
             if let Some(needle) = needle.as_deref()
                 && !name.to_lowercase().contains(needle)
+                && !key.contains(needle)
             {
                 continue;
             }
-            let key = name.to_lowercase();
             let entry = grouped
                 .entry(key)
                 .or_insert_with(|| (name.clone(), std::collections::HashSet::new()));
+            entry.0 = crate::authors::prefer_display_name(&entry.0, &name);
             entry.1.insert(series_id);
         }
     }
@@ -1313,36 +1410,94 @@ pub async fn list_unmatched_page(
     Ok((rows, total))
 }
 
-/// Lowercased names currently on the author watch list.
+/// Normalized author keys currently on the author watch list.
 pub async fn watched_author_keys(
     pool: &SqlitePool,
 ) -> Result<std::collections::HashSet<String>, QueryError> {
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT author FROM author_watches")
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT author_key FROM author_watches")
         .fetch_all(pool)
         .await?;
 
-    Ok(rows
-        .into_iter()
-        .map(|(name,)| name.trim().to_lowercase())
-        .collect())
+    Ok(rows.into_iter().map(|(key,)| key).collect())
 }
 
-/// Marks an author as watched. A second watch for the same name (ignoring
-/// case) keeps the original row. A blank name is ignored.
+/// Recomputes `author_watches.author_key` with [`crate::authors::normalize_author_key`]
+/// after migrations. Migration 0008 only copies the raw display name into the
+/// new table; this merge step is what makes "J.K. Rowling" and "JK Rowling"
+/// share one row. Duplicate keys keep [`crate::authors::prefer_display_name`]
+/// and the earliest `created_at`.
+pub async fn rewrite_author_watch_keys(pool: &SqlitePool) -> Result<(), QueryError> {
+    let rows: Vec<(String, String, chrono::DateTime<Utc>)> =
+        sqlx::query_as("SELECT author_key, display_name, created_at FROM author_watches")
+            .fetch_all(pool)
+            .await?;
+
+    let mut merged: std::collections::HashMap<String, (String, chrono::DateTime<Utc>)> =
+        std::collections::HashMap::new();
+    for (_provisional_key, display_name, created_at) in rows {
+        let key = crate::authors::normalize_author_key(&display_name);
+        if key.is_empty() {
+            continue;
+        }
+        match merged.get_mut(&key) {
+            Some((display, created)) => {
+                *display = crate::authors::prefer_display_name(display, &display_name);
+                if created_at < *created {
+                    *created = created_at;
+                }
+            }
+            None => {
+                merged.insert(key, (display_name, created_at));
+            }
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM author_watches")
+        .execute(&mut *tx)
+        .await?;
+    for (key, (display_name, created_at)) in &merged {
+        sqlx::query(
+            r#"
+            INSERT INTO author_watches (author_key, display_name, created_at)
+            VALUES (?, ?, ?)
+            "#,
+        )
+        .bind(key)
+        .bind(display_name)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    Ok(())
+}
+
+/// Marks an author as watched under their normalized identity. A second watch
+/// for a punctuation/spacing variant keeps the original row but may widen
+/// `display_name` to the longer spelling. A blank name is ignored.
 pub async fn watch_author(pool: &SqlitePool, author: &str) -> Result<(), QueryError> {
-    let author = author.trim();
-    if author.is_empty() {
+    let display = author.trim();
+    let key = crate::authors::normalize_author_key(display);
+    if key.is_empty() {
         return Ok(());
     }
 
     sqlx::query(
         r#"
-        INSERT INTO author_watches (author, created_at)
-        VALUES (?, ?)
-        ON CONFLICT(author) DO NOTHING
+        INSERT INTO author_watches (author_key, display_name, created_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(author_key) DO UPDATE SET
+            display_name = CASE
+                WHEN length(excluded.display_name) > length(author_watches.display_name)
+                THEN excluded.display_name
+                ELSE author_watches.display_name
+            END
         "#,
     )
-    .bind(author)
+    .bind(key)
+    .bind(display)
     .bind(Utc::now())
     .execute(pool)
     .await?;
@@ -1350,10 +1505,15 @@ pub async fn watch_author(pool: &SqlitePool, author: &str) -> Result<(), QueryEr
     Ok(())
 }
 
-/// Removes an author from the watch list. Unwatching an unknown name is a no-op.
+/// Removes an author from the watch list by normalized identity. Unwatching
+/// an unknown name is a no-op.
 pub async fn unwatch_author(pool: &SqlitePool, author: &str) -> Result<(), QueryError> {
-    sqlx::query("DELETE FROM author_watches WHERE author = ? COLLATE NOCASE")
-        .bind(author.trim())
+    let key = crate::authors::normalize_author_key(author);
+    if key.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM author_watches WHERE author_key = ?")
+        .bind(key)
         .execute(pool)
         .await?;
 
@@ -1364,7 +1524,7 @@ pub async fn unwatch_author(pool: &SqlitePool, author: &str) -> Result<(), Query
 /// an owned book. `series_watched` is true when that series has any release
 /// on the watch list.
 pub async fn author_books(pool: &SqlitePool, author: &str) -> Result<Vec<AuthorBook>, QueryError> {
-    let wanted = author.trim().to_lowercase();
+    let wanted = crate::authors::normalize_author_key(author);
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
@@ -1387,7 +1547,7 @@ pub async fn author_books(pool: &SqlitePool, author: &str) -> Result<Vec<AuthorB
         .filter(|(_, name)| {
             split_author_names(name)
                 .iter()
-                .any(|part| part.to_lowercase() == wanted)
+                .any(|part| crate::authors::normalize_author_key(part) == wanted)
         })
         .map(|(id, _)| id)
         .collect();
@@ -1472,6 +1632,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("first upsert");
@@ -1484,6 +1645,7 @@ mod tests {
             Some("ASIN123"),
             None,
             Some("Jane Author"),
+            None,
         )
         .await
         .expect("second upsert");
@@ -1515,6 +1677,8 @@ mod tests {
             None,
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("first upsert");
@@ -1526,6 +1690,8 @@ mod tests {
             Some(1.0),
             None,
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -1558,6 +1724,8 @@ mod tests {
             Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
             ReleaseStatus::Released,
             None,
+            None,
+            None,
         )
         .await
         .expect("first insert");
@@ -1581,6 +1749,8 @@ mod tests {
             Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
             ReleaseStatus::Released,
             None,
+            None,
+            None,
         )
         .await
         .expect("copied insert");
@@ -1598,6 +1768,8 @@ mod tests {
             Some(1.0),
             Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
             ReleaseStatus::Released,
+            None,
+            None,
             None,
         )
         .await
@@ -1626,6 +1798,8 @@ mod tests {
             None,
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert a1");
@@ -1637,6 +1811,8 @@ mod tests {
             Some(1.0),
             None,
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -1669,6 +1845,8 @@ mod tests {
             Some(future),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert upcoming");
@@ -1680,6 +1858,8 @@ mod tests {
             None,
             Some(past),
             ReleaseStatus::Released,
+            None,
+            None,
             None,
         )
         .await
@@ -1779,6 +1959,7 @@ mod tests {
             None,
             None,
             Some("Alice Writer"),
+            None,
         )
         .await
         .expect("owned a1");
@@ -1791,6 +1972,8 @@ mod tests {
             Some(today - chrono::Duration::days(30)),
             ReleaseStatus::Owned,
             None,
+            None,
+            None,
         )
         .await
         .expect("release a1");
@@ -1802,6 +1985,8 @@ mod tests {
             Some(2.0),
             Some(today + chrono::Duration::days(10)),
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -1819,6 +2004,8 @@ mod tests {
             Some(1.0),
             Some(today - chrono::Duration::days(5)),
             ReleaseStatus::Released,
+            None,
+            None,
             None,
         )
         .await
@@ -1873,6 +2060,8 @@ mod tests {
             Some(today + chrono::Duration::days(7)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("future release");
@@ -1885,6 +2074,8 @@ mod tests {
             None,
             Some(today - chrono::Duration::days(1)),
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -1909,7 +2100,7 @@ mod tests {
             ("item-2", Some("Alice Writer")),
             ("item-3", None),
         ] {
-            upsert_owned_book(&pool, series.id, item, item, None, None, None, author)
+            upsert_owned_book(&pool, series.id, item, item, None, None, None, author, None)
                 .await
                 .expect("upsert book");
         }
@@ -1941,6 +2132,7 @@ mod tests {
             None,
             None,
             crate::db::models::MatchStatus::Ignored,
+            None,
         )
         .await
         .expect("ignore series");
@@ -1950,7 +2142,7 @@ mod tests {
             (other.id, "b1", Some("Ada Lovelace")),
             (ignored.id, "c1", Some("Ada Lovelace")),
         ] {
-            upsert_owned_book(&pool, series_id, item, item, None, None, None, author)
+            upsert_owned_book(&pool, series_id, item, item, None, None, None, author, None)
                 .await
                 .expect("owned book");
         }
@@ -1962,6 +2154,8 @@ mod tests {
             Some(2.0),
             Some(today + chrono::Duration::days(4)),
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -1975,6 +2169,8 @@ mod tests {
             Some(today - chrono::Duration::days(2)),
             ReleaseStatus::Released,
             None,
+            None,
+            None,
         )
         .await
         .expect("released");
@@ -1986,6 +2182,8 @@ mod tests {
             None,
             Some(today + chrono::Duration::days(1)),
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -2049,6 +2247,8 @@ mod tests {
             Some(chrono::Utc::now().date_naive() + chrono::Duration::days(30)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert release");
@@ -2095,9 +2295,19 @@ mod tests {
             .await
             .expect("upsert gone");
         for (series_id, item) in [(kept.id, "li-keep"), (gone.id, "li-gone")] {
-            upsert_owned_book(&pool, series_id, item, "Book", Some(1.0), None, None, None)
-                .await
-                .expect("upsert book");
+            upsert_owned_book(
+                &pool,
+                series_id,
+                item,
+                "Book",
+                Some(1.0),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("upsert book");
         }
         let release = upsert_known_release(
             &pool,
@@ -2107,6 +2317,8 @@ mod tests {
             Some(2.0),
             None,
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -2186,6 +2398,8 @@ mod tests {
             Some(today + chrono::Duration::days(3)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert due");
@@ -2201,6 +2415,8 @@ mod tests {
             Some(today + chrono::Duration::days(10)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert later");
@@ -2215,6 +2431,8 @@ mod tests {
             None,
             None,
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -2256,6 +2474,8 @@ mod tests {
             Some(today - chrono::Duration::days(7)),
             ReleaseStatus::Released,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert due");
@@ -2270,6 +2490,8 @@ mod tests {
             None,
             Some(today - chrono::Duration::days(1)),
             ReleaseStatus::Released,
+            None,
+            None,
             None,
         )
         .await
@@ -2299,6 +2521,8 @@ mod tests {
             None,
             Some(today - chrono::Duration::days(1)),
             ReleaseStatus::Released,
+            None,
+            None,
             None,
         )
         .await
@@ -2330,6 +2554,8 @@ mod tests {
             Some(today + chrono::Duration::days(60)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert far");
@@ -2342,6 +2568,8 @@ mod tests {
             Some(today + chrono::Duration::days(5)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert soon");
@@ -2353,6 +2581,8 @@ mod tests {
             None,
             None,
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -2427,6 +2657,8 @@ mod tests {
             Some(today + chrono::Duration::days(30)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("later release");
@@ -2438,6 +2670,8 @@ mod tests {
             None,
             Some(today + chrono::Duration::days(3)),
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -2466,6 +2700,8 @@ mod tests {
             None,
             None,
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -2531,6 +2767,7 @@ mod tests {
             None,
             None,
             MatchStatus::Matched,
+            None,
         )
         .await
         .expect("match");
@@ -2542,6 +2779,8 @@ mod tests {
             Some(1.0),
             Some(today + chrono::Duration::days(10)),
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -2555,6 +2794,8 @@ mod tests {
             Some(today + chrono::Duration::days(120)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("far");
@@ -2566,6 +2807,8 @@ mod tests {
             Some(3.0),
             None,
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -2615,5 +2858,133 @@ mod tests {
                 .expect("page");
         assert_eq!(total, 3);
         assert_eq!(page.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn majority_owned_language_picks_most_common_tag() {
+        let pool = test_pool().await;
+        let series = upsert_series(&pool, "abs-1", "Some Series", false)
+            .await
+            .expect("series");
+        for (item, lang) in [("a", "en"), ("b", "en"), ("c", "de")] {
+            upsert_owned_book(
+                &pool,
+                series.id,
+                item,
+                item,
+                None,
+                None,
+                None,
+                None,
+                Some(lang),
+            )
+            .await
+            .expect("book");
+        }
+        let lang = majority_owned_language(&pool).await.expect("majority");
+        assert_eq!(lang.as_deref(), Some("en"));
+    }
+
+    #[tokio::test]
+    async fn upcoming_page_hides_collapsed_and_cross_series_duplicates() {
+        let pool = test_pool().await;
+        let today = chrono::Utc::now().date_naive();
+        let a = upsert_series(&pool, "abs-a", "Series A", false)
+            .await
+            .expect("a");
+        let b = upsert_series(&pool, "abs-b", "Series B", false)
+            .await
+            .expect("b");
+        set_series_match(
+            &pool,
+            a.id,
+            Some("1"),
+            Some("Series A"),
+            Some("a"),
+            MatchStatus::Matched,
+            Some(true),
+        )
+        .await
+        .expect("match a");
+        set_series_match(
+            &pool,
+            b.id,
+            Some("2"),
+            Some("Series B"),
+            Some("b"),
+            MatchStatus::Matched,
+            None,
+        )
+        .await
+        .expect("match b");
+
+        // Same Hardcover book in two series: only the lower id row lists.
+        upsert_known_release(
+            &pool,
+            a.id,
+            "hc-shared",
+            "Shared Book",
+            Some(1.0),
+            Some(today + chrono::Duration::days(10)),
+            ReleaseStatus::Upcoming,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("shared a");
+        upsert_known_release(
+            &pool,
+            b.id,
+            "hc-shared",
+            "Shared Book",
+            Some(1.0),
+            Some(today + chrono::Duration::days(10)),
+            ReleaseStatus::Upcoming,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("shared b");
+        // Collapsed variant must not appear on the list.
+        upsert_known_release(
+            &pool,
+            a.id,
+            "hc-variant",
+            "Shared Book DE",
+            Some(1.0),
+            Some(today + chrono::Duration::days(10)),
+            ReleaseStatus::Upcoming,
+            None,
+            Some("hc-shared"),
+            Some("translation"),
+        )
+        .await
+        .expect("variant");
+
+        let (rows, total) =
+            list_upcoming_releases_page(&pool, None, true, None, None, 50, 0, today)
+                .await
+                .expect("list");
+        assert_eq!(total, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source_book_id, "hc-shared");
+        assert_eq!(rows[0].series_id, a.id);
+
+        let (completed, _) = list_series_overview_page(
+            &pool,
+            today,
+            None,
+            SeriesStateFilter::Completed,
+            false,
+            50,
+            0,
+        )
+        .await
+        .expect("completed filter");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].abs_name, "Series A");
+        assert!(completed[0].is_completed);
     }
 }

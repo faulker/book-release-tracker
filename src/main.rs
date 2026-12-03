@@ -39,19 +39,27 @@ async fn main() -> anyhow::Result<()> {
 
 /// Builds the ABS, Hardcover, and optional Audnexus clients from config.
 /// Shared by check and daemon modes so both wire clients identically.
-fn build_clients(
+///
+/// Hardcover language: an explicit Settings/config value wins. When empty
+/// (the new default), the filter is derived from the majority
+/// `owned_books.language` tag already synced from Audiobookshelf. If the
+/// library has no language tags yet, filtering is disabled for this run and
+/// the next check re-derives after ABS sync fills them in.
+async fn build_clients(
     config: &config::Config,
+    pool: &sqlx::SqlitePool,
 ) -> anyhow::Result<(AbsClient, HardcoverClient, Option<AudnexusClient>)> {
     let abs_base = Url::parse(&config.audiobookshelf.base_url)
         .context("audiobookshelf.base_url is not a valid URL")?;
     let abs = AbsClient::new(abs_base, config.audiobookshelf.api_key.clone());
 
+    let language = resolve_hardcover_language(&config.hardcover.language, pool).await?;
     let hardcover = HardcoverClient::new(
         HardcoverClient::default_endpoint(),
         config.hardcover.token.clone(),
         config.hardcover.min_request_interval_ms,
         config.hardcover.max_retries,
-        Some(config.hardcover.language.clone()).filter(|l| !l.trim().is_empty()),
+        language,
     );
 
     let enricher = if config.audnexus.enabled {
@@ -65,6 +73,20 @@ fn build_clients(
     Ok((abs, hardcover, enricher))
 }
 
+/// Explicit config language wins; otherwise majority ABS owned-book language.
+async fn resolve_hardcover_language(
+    configured: &str,
+    pool: &SqlitePool,
+) -> anyhow::Result<Option<String>> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        return Ok(Some(configured.to_ascii_lowercase()));
+    }
+    book_release_tracker::db::queries::majority_owned_language(pool)
+        .await
+        .context("could not derive Hardcover language from owned books")
+}
+
 /// Builds the clients from config, runs one check, and exits with the
 /// cron-friendly code from the report: 0 ok, 1 partial, 2 failed. Notifiers
 /// are whatever `build_notifiers` assembles from `[notify.*]` config (always
@@ -74,7 +96,7 @@ async fn run_check(config: &config::Config, partial: bool) -> anyhow::Result<()>
         .await
         .context("could not open the tracker database")?;
 
-    let (abs, hardcover, enricher) = build_clients(config)?;
+    let (abs, hardcover, enricher) = build_clients(config, &pool).await?;
 
     let notifiers = build_notifiers(config);
 
@@ -113,7 +135,7 @@ async fn run_daemon(
         .await
         .context("could not open the tracker database")?;
 
-    let (abs, hardcover, enricher) = build_clients(config)?;
+    let (abs, hardcover, enricher) = build_clients(config, &pool).await?;
     // Shared with the dashboard, which resolves pasted Hardcover URLs.
     let hardcover = Arc::new(hardcover);
     let notifiers = build_notifiers(config);
