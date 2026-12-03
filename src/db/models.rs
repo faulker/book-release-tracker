@@ -109,6 +109,8 @@ pub struct KnownRelease {
     pub primary_source_book_id: Option<String>,
     /// `translation` | `edition` | `box_set` when collapsed; NULL on primaries.
     pub collapse_reason: Option<String>,
+    /// When set, the New page hides this release across subsequent syncs.
+    pub dismissed_at: Option<DateTime<Utc>>,
 }
 
 /// A manual ABS-name -> Hardcover-series mapping, edited via the dashboard.

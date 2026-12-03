@@ -159,9 +159,8 @@ async fn run_daemon(
         tracing::info!("audiobookshelf is up");
     }
 
-    // tokio::time::interval panics on a zero period, so clamp to 1 day.
+    let live = web::live::new_handle(config);
     let interval_days = config.check.interval_days.max(1);
-    let every = Duration::from_secs(interval_days * 86_400);
     tracing::info!(
         interval_days,
         "daemon started; running a check now, then on the interval (ctrl-c to stop)"
@@ -176,16 +175,16 @@ async fn run_daemon(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // The scheduler is spawned (not select!-inline) so ctrl-c never cancels a
-    // check mid-flight; shutdown is only observed between runs.
+    // check mid-flight; shutdown is only observed between runs. Live settings
+    // (interval, library ids, run timeout) are re-read each cycle so Settings
+    // reload takes effect without restarting the process.
     let scheduler = tokio::spawn(scheduler_loop(
         pool.clone(),
         abs,
         hardcover.clone(),
         enricher,
         notifiers,
-        config.audiobookshelf.library_ids.clone(),
-        every,
-        config.check.run_timeout(),
+        live.clone(),
         run_rx,
         shutdown_rx.clone(),
     ));
@@ -215,10 +214,10 @@ async fn run_daemon(
     let state = web::AppState {
         pool: pool.clone(),
         run_tx: run_tx.clone(),
-        interval: every,
         config_path,
-        timezone: config.dashboard.timezone.clone(),
-        metadata: Some(hardcover),
+        live,
+        metadata: Some(hardcover.clone()),
+        hardcover: Some(hardcover),
     };
     let mut server_shutdown = shutdown_rx.clone();
     let server = async move {
@@ -264,15 +263,16 @@ async fn run_daemon(
     Ok(())
 }
 
-/// The daemon's check loop: one full run on startup, then a partial run per
-/// `every` tick (series with a book already scheduled for a future date are
-/// skipped), plus dashboard run-now signals carrying their own mode (which
-/// restart the countdown). Each run also delivers due watch-list reminders
-/// (`run_check` does this first). Runs are strictly serial within this loop,
-/// so two checks can never overlap; run-now presses that arrive mid-run are
-/// drained afterwards because the run that just finished already covers
-/// them. A check failure (e.g. the database briefly unavailable) is logged
-/// and the loop continues.
+/// The daemon's check loop: one full run on startup, then a partial run after
+/// each live interval (series with a book already scheduled for a future date
+/// are skipped), plus dashboard run-now signals carrying their own mode
+/// (which restart the countdown). Interval / library ids / run timeout are
+/// read from `live` each cycle so Settings reload applies without a restart.
+/// Each run also delivers due watch-list reminders (`run_check` does this
+/// first). Runs are strictly serial within this loop, so two checks can never
+/// overlap; run-now presses that arrive mid-run are drained afterwards
+/// because the run that just finished already covers them. A check failure
+/// (e.g. the database briefly unavailable) is logged and the loop continues.
 #[allow(clippy::too_many_arguments)] // one arg per collaborator, mirroring checker::run_check
 async fn scheduler_loop(
     pool: SqlitePool,
@@ -280,29 +280,34 @@ async fn scheduler_loop(
     hardcover: Arc<HardcoverClient>,
     enricher: Option<AudnexusClient>,
     notifiers: Vec<Box<dyn Notifier>>,
-    library_ids: Vec<String>,
-    every: Duration,
-    run_timeout: Option<Duration>,
+    live: web::live::LiveSettingsHandle,
     mut run_rx: mpsc::Receiver<checker::ScanMode>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut ticker = tokio::time::interval(every);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut first_run = true;
 
     loop {
-        // The first tick completes immediately, giving the startup check.
+        // Sleep uses the current live interval so a Settings reload shortens
+        // or lengthens the wait for the next tick. The first cycle runs now.
+        let wait = if first_run {
+            Duration::ZERO
+        } else {
+            live.read().await.interval
+        };
+
         let mode;
         tokio::select! {
-            _ = ticker.tick() => {
-                // Initial scan covers everything; interval scans are partial.
-                mode = if first_run { checker::ScanMode::Full } else { checker::ScanMode::Partial };
+            _ = tokio::time::sleep(wait) => {
+                mode = if first_run {
+                    checker::ScanMode::Full
+                } else {
+                    checker::ScanMode::Partial
+                };
             }
             signal = run_rx.recv() => {
                 match signal {
                     Some(requested) => {
                         tracing::info!(mode = ?requested, "run-now signal received from dashboard");
-                        ticker.reset();
                         mode = requested;
                     }
                     // All senders dropped; the daemon is tearing down.
@@ -312,6 +317,11 @@ async fn scheduler_loop(
             _ = shutdown_rx.changed() => break,
         }
         first_run = false;
+
+        let (library_ids, run_timeout) = {
+            let settings = live.read().await;
+            (settings.library_ids.clone(), settings.run_timeout)
+        };
 
         let today = chrono::Utc::now().date_naive();
 

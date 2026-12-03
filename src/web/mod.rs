@@ -1,18 +1,18 @@
 //! Web dashboard (daemon mode only): server-rendered HTML over the tracker
-//! database, plus form posts for series overrides, run-now, and config-file
-//! edits (the settings page). The dashboard never talks to ABS; it reads what
-//! the checker wrote, nudges the scheduler through `run_tx`, and rewrites
-//! `config.toml` for the next daemon start. Its Hardcover calls are
-//! resolving a pasted series URL to an id and syncing a series right after
-//! its override id is saved.
+//! database, plus form posts for series overrides, run-now, config-file
+//! edits, Hardcover search, series merge, and New dismiss/watch. The
+//! dashboard never talks to ABS; it reads what the checker wrote, nudges the
+//! scheduler through `run_tx`, and rewrites `config.toml`. Live settings
+//! (interval, timezone, library ids, run timeout, Hardcover language) apply
+//! without a restart; bind/credentials/notifications still need one.
 
 pub mod handlers;
+pub mod live;
 pub mod paging;
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -21,6 +21,9 @@ use tokio::sync::mpsc;
 
 use crate::checker::ScanMode;
 use crate::metadata::MetadataSource;
+use crate::metadata::hardcover::HardcoverClient;
+
+use self::live::LiveSettingsHandle;
 
 /// Shared state for all dashboard handlers.
 #[derive(Clone)]
@@ -31,17 +34,16 @@ pub struct AppState {
     /// mode. Bounded at 1 so a second press while a check is running/queued
     /// fails fast ("already running").
     pub run_tx: mpsc::Sender<ScanMode>,
-    /// Configured check interval, shown on the status page.
-    pub interval: Duration,
     /// Path to `config.toml`; the settings page reads and rewrites it.
-    /// Changes take effect on the next daemon start, not live.
     pub config_path: PathBuf,
-    /// IANA timezone for dashboard timestamps; empty means system local.
-    /// Taken from `dashboard.timezone` at daemon start.
-    pub timezone: String,
-    /// Metadata source for resolving pasted series page URLs to ids on the
-    /// override form. `None` disables URL input (ids still work).
+    /// Hot-reloadable interval / timezone / library ids / language.
+    pub live: LiveSettingsHandle,
+    /// Metadata source for resolving pasted series page URLs to ids and for
+    /// Hardcover search on Unmatched. `None` disables those features.
     pub metadata: Option<Arc<dyn MetadataSource>>,
+    /// Concrete Hardcover client when available, so Settings reload can update
+    /// the language filter without rebuilding the scheduler's Arc.
+    pub hardcover: Option<Arc<HardcoverClient>>,
 }
 
 /// Builds the dashboard router. Separate from [`serve`] so tests can drive
@@ -57,8 +59,13 @@ pub fn router(state: AppState) -> Router {
         .route("/series", get(handlers::series))
         .route("/series/{id}", get(handlers::series_detail))
         .route("/series/ignore", post(handlers::set_ignore))
+        .route(
+            "/series/merge",
+            get(handlers::merge_series_form).post(handlers::merge_series),
+        )
         .route("/upcoming", get(handlers::upcoming))
         .route("/new", get(handlers::new_releases))
+        .route("/new/dismiss", post(handlers::dismiss_new_release))
         .route("/authors", get(handlers::authors))
         .route("/authors/{name}", get(handlers::author_detail))
         .route("/authors/watch", post(handlers::watch_author))
@@ -67,10 +74,12 @@ pub fn router(state: AppState) -> Router {
         .route("/watch", post(handlers::add_watch))
         .route("/watch/remove", post(handlers::remove_watch))
         .route("/unmatched", get(handlers::unmatched))
+        .route("/hardcover/search", get(handlers::hardcover_search))
         .route(
             "/settings",
             get(handlers::settings).post(handlers::save_settings),
         )
+        .route("/settings/reload", post(handlers::reload_settings))
         .route("/settings/test-email", post(handlers::test_email))
         .route("/settings/test-ntfy", post(handlers::test_ntfy))
         .route("/overrides", post(handlers::save_override))

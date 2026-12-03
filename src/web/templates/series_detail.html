@@ -5,6 +5,9 @@
 {% block content %}
 <p class="muted"><a href="/series">&larr; All series</a></p>
 <h1>{{ abs_name }}</h1>
+{% if !flash.is_empty() %}
+<p class="flash">{{ flash }}</p>
+{% endif %}
 {% if !authors.is_empty() %}
 <p class="authors">
   {% for author in authors %}{% if !loop.first %}, {% endif %}{% if author.watched %}{% include "star.html" %}{% endif %}<a href="{{ author.url }}">{{ author.name }}</a>{% endfor %}
@@ -22,13 +25,32 @@
 </p>
 
 <h2>Hardcover match</h2>
-<p class="muted">Wrong series? Paste the right Hardcover series URL or id. The next check re-matches it.</p>
+<p class="muted">Wrong series? Paste the right Hardcover series URL or id, or search Hardcover.</p>
 <form class="inline" method="post" action="/overrides">
   <input type="hidden" name="abs_name" value="{{ abs_name }}">
   <input type="hidden" name="back" value="/series/{{ id }}">
   <input type="text" name="hardcover_series_id" value="{{ hardcover_id }}" placeholder="Hardcover series URL or id" aria-label="Hardcover series URL or id">
   <button type="submit" class="ghost">Save</button>
 </form>
+<p><a class="ghost" href="{{ search_href|safe }}">Search Hardcover</a></p>
+
+{% if !merge_targets.is_empty() %}
+<h2>Merge another series into this one</h2>
+<p class="muted">Pick a series to fold into this keeper. You will confirm on the next page before anything changes.</p>
+<form class="inline" method="get" action="/series/merge">
+  <input type="hidden" name="keeper" value="{{ id }}">
+  <label>
+    <span class="muted">Other series</span>
+    <select name="other" required aria-label="Series to merge into this one">
+      <option value="" selected disabled>Choose series…</option>
+      {% for target in merge_targets %}
+      <option value="{{ target.id }}">{{ target.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button type="submit" class="ghost">Review merge</button>
+</form>
+{% endif %}
 
 <h2>Upcoming</h2>
 {% if upcoming.is_empty() %}

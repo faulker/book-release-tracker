@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+
+{% block title %}Hardcover search - book-release-tracker{% endblock %}
+
+{% block content %}
+<p class="muted"><a href="{{ back }}">&larr; Back</a></p>
+<h1>Search Hardcover</h1>
+<p class="lede">Find a Hardcover series for <strong>{{ abs_name }}</strong>, then Apply to save it through the usual override path.</p>
+
+<form class="filter-bar" method="get" action="/hardcover/search">
+  <input type="hidden" name="abs_name" value="{{ abs_name }}">
+  <input type="hidden" name="back" value="{{ back }}">
+  <input type="search" name="q" value="{{ query }}" placeholder="Series name&hellip;" aria-label="Search Hardcover" {% if search_disabled %}disabled{% endif %}>
+  <button type="submit" class="ghost" {% if search_disabled %}disabled{% endif %}>Search</button>
+</form>
+
+{% if search_disabled %}
+<p class="empty">Hardcover search needs the daemon's Hardcover client.</p>
+{% else %}
+  {% if !error.is_empty() %}
+  <p class="form-errors">{{ error }}</p>
+  {% else %}
+    {% if hits.is_empty() %}
+    <p class="empty">No Hardcover series matched this search.</p>
+    {% else %}
+    <div class="table-scroll">
+    <table>
+      <thead>
+        <tr><th>Series</th><th>Readers</th><th></th></tr>
+      </thead>
+      <tbody>
+      {% for hit in hits %}
+      <tr>
+        <td class="title-cell" data-label="Series">
+          {{ hit.name }}
+          {% if hit.completed %}<span class="status status-completed">completed</span>{% endif %}
+          {% if !hit.slug_url.is_empty() %}
+          <a class="ext-link" href="{{ hit.slug_url }}" target="_blank" rel="noopener" title="Open on Hardcover" aria-label="Open on Hardcover">
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M7 9l6.5-6.5"/></svg>
+          </a>
+          {% endif %}
+        </td>
+        <td class="muted" data-label="Readers">{% if !hit.readers.is_empty() %}{{ hit.readers }}{% else %}—{% endif %}</td>
+        <td data-label="">
+          <form class="inline" method="post" action="/overrides">
+            <input type="hidden" name="abs_name" value="{{ abs_name }}">
+            <input type="hidden" name="hardcover_series_id" value="{{ hit.source_id }}">
+            <input type="hidden" name="back" value="{{ back }}">
+            <button type="submit">Apply</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% endif %}
+  {% endif %}
+{% endif %}
+{% endblock %}
