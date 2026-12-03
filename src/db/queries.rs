@@ -562,6 +562,217 @@ pub async fn list_new_releases(pool: &SqlitePool) -> Result<Vec<KnownRelease>, Q
     Ok(rows)
 }
 
+/// SQL fragment: a release date is usable when present and year >= 1000.
+/// Matches the dashboard's display floor for bogus Hardcover dates.
+const PLAUSIBLE_DATE_SQL: &str =
+    "kr.release_date IS NOT NULL AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000";
+
+/// Paginated upcoming releases for the dashboard. When `window_all` is false,
+/// only books releasing within `today..=today+window_days` are included, plus
+/// undated/bogus-dated books (so they stay reachable without switching to All).
+/// `q` is an optional `LIKE` pattern (`%needle%`, already escaped).
+/// `watched` filters to watched (`Some(true)`) or unwatched (`Some(false)`).
+#[allow(clippy::too_many_arguments)]
+pub async fn list_upcoming_releases_page(
+    pool: &SqlitePool,
+    q: Option<&str>,
+    window_all: bool,
+    window_days: Option<i64>,
+    watched: Option<bool>,
+    limit: i64,
+    offset: i64,
+    today: NaiveDate,
+) -> Result<(Vec<KnownRelease>, i64), QueryError> {
+    let until = today + chrono::Duration::days(window_days.unwrap_or(90));
+    let pattern = q.unwrap_or("");
+    let has_q = q.is_some();
+    let watch_filter = match watched {
+        Some(true) => "watched",
+        Some(false) => "unwatched",
+        None => "",
+    };
+
+    let (total,): (i64,) = sqlx::query_as(&format!(
+        r#"
+        SELECT COUNT(*) FROM known_releases kr
+        JOIN series s ON s.id = kr.series_id
+        LEFT JOIN (
+            SELECT series_id, GROUP_CONCAT(DISTINCT author) AS authors
+            FROM owned_books WHERE author IS NOT NULL GROUP BY series_id
+        ) a ON a.series_id = kr.series_id
+        LEFT JOIN watches w ON w.known_release_id = kr.id
+        WHERE kr.status = 'upcoming'
+          AND s.match_status != 'ignored'
+          AND s.archived_at IS NULL
+          AND (
+            ?1
+            OR (({plausible}) AND kr.release_date >= ?2 AND kr.release_date <= ?3)
+            OR NOT ({plausible})
+          )
+          AND (
+            NOT ?4
+            OR s.abs_name LIKE ?5 ESCAPE '\'
+            OR kr.title LIKE ?5 ESCAPE '\'
+            OR IFNULL(a.authors, '') LIKE ?5 ESCAPE '\'
+          )
+          AND (
+            ?6 = ''
+            OR (?6 = 'watched' AND w.known_release_id IS NOT NULL)
+            OR (?6 = 'unwatched' AND w.known_release_id IS NULL)
+          )
+        "#,
+        plausible = PLAUSIBLE_DATE_SQL
+    ))
+    .bind(window_all)
+    .bind(today)
+    .bind(until)
+    .bind(has_q)
+    .bind(pattern)
+    .bind(watch_filter)
+    .fetch_one(pool)
+    .await?;
+
+    let rows = sqlx::query_as::<_, KnownRelease>(&format!(
+        r#"
+        SELECT kr.* FROM known_releases kr
+        JOIN series s ON s.id = kr.series_id
+        LEFT JOIN (
+            SELECT series_id, GROUP_CONCAT(DISTINCT author) AS authors
+            FROM owned_books WHERE author IS NOT NULL GROUP BY series_id
+        ) a ON a.series_id = kr.series_id
+        LEFT JOIN watches w ON w.known_release_id = kr.id
+        WHERE kr.status = 'upcoming'
+          AND s.match_status != 'ignored'
+          AND s.archived_at IS NULL
+          AND (
+            ?1
+            OR (({plausible}) AND kr.release_date >= ?2 AND kr.release_date <= ?3)
+            OR NOT ({plausible})
+          )
+          AND (
+            NOT ?4
+            OR s.abs_name LIKE ?5 ESCAPE '\'
+            OR kr.title LIKE ?5 ESCAPE '\'
+            OR IFNULL(a.authors, '') LIKE ?5 ESCAPE '\'
+          )
+          AND (
+            ?6 = ''
+            OR (?6 = 'watched' AND w.known_release_id IS NOT NULL)
+            OR (?6 = 'unwatched' AND w.known_release_id IS NULL)
+          )
+        ORDER BY CASE WHEN ({plausible}) THEN 0 ELSE 1 END,
+                 kr.release_date ASC,
+                 kr.title COLLATE NOCASE
+        LIMIT ?7 OFFSET ?8
+        "#,
+        plausible = PLAUSIBLE_DATE_SQL
+    ))
+    .bind(window_all)
+    .bind(today)
+    .bind(until)
+    .bind(has_q)
+    .bind(pattern)
+    .bind(watch_filter)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
+}
+
+/// Paginated new releases for the dashboard. When `window_all` is false, only
+/// books released within `today-window_days..=today` are included, plus
+/// undated/bogus-dated released books.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_new_releases_page(
+    pool: &SqlitePool,
+    q: Option<&str>,
+    window_all: bool,
+    window_days: Option<i64>,
+    limit: i64,
+    offset: i64,
+    today: NaiveDate,
+) -> Result<(Vec<KnownRelease>, i64), QueryError> {
+    let since = today - chrono::Duration::days(window_days.unwrap_or(90));
+    let pattern = q.unwrap_or("");
+    let has_q = q.is_some();
+
+    let (total,): (i64,) = sqlx::query_as(&format!(
+        r#"
+        SELECT COUNT(*) FROM known_releases kr
+        JOIN series s ON s.id = kr.series_id
+        LEFT JOIN (
+            SELECT series_id, GROUP_CONCAT(DISTINCT author) AS authors
+            FROM owned_books WHERE author IS NOT NULL GROUP BY series_id
+        ) a ON a.series_id = kr.series_id
+        WHERE kr.status = 'released'
+          AND s.match_status != 'ignored'
+          AND s.archived_at IS NULL
+          AND (
+            ?1
+            OR (({plausible}) AND kr.release_date >= ?2 AND kr.release_date <= ?3)
+            OR NOT ({plausible})
+          )
+          AND (
+            NOT ?4
+            OR s.abs_name LIKE ?5 ESCAPE '\'
+            OR kr.title LIKE ?5 ESCAPE '\'
+            OR IFNULL(a.authors, '') LIKE ?5 ESCAPE '\'
+          )
+        "#,
+        plausible = PLAUSIBLE_DATE_SQL
+    ))
+    .bind(window_all)
+    .bind(since)
+    .bind(today)
+    .bind(has_q)
+    .bind(pattern)
+    .fetch_one(pool)
+    .await?;
+
+    let rows = sqlx::query_as::<_, KnownRelease>(&format!(
+        r#"
+        SELECT kr.* FROM known_releases kr
+        JOIN series s ON s.id = kr.series_id
+        LEFT JOIN (
+            SELECT series_id, GROUP_CONCAT(DISTINCT author) AS authors
+            FROM owned_books WHERE author IS NOT NULL GROUP BY series_id
+        ) a ON a.series_id = kr.series_id
+        WHERE kr.status = 'released'
+          AND s.match_status != 'ignored'
+          AND s.archived_at IS NULL
+          AND (
+            ?1
+            OR (({plausible}) AND kr.release_date >= ?2 AND kr.release_date <= ?3)
+            OR NOT ({plausible})
+          )
+          AND (
+            NOT ?4
+            OR s.abs_name LIKE ?5 ESCAPE '\'
+            OR kr.title LIKE ?5 ESCAPE '\'
+            OR IFNULL(a.authors, '') LIKE ?5 ESCAPE '\'
+          )
+        ORDER BY CASE WHEN ({plausible}) THEN 0 ELSE 1 END,
+                 kr.release_date DESC,
+                 kr.title COLLATE NOCASE
+        LIMIT ?6 OFFSET ?7
+        "#,
+        plausible = PLAUSIBLE_DATE_SQL
+    ))
+    .bind(window_all)
+    .bind(since)
+    .bind(today)
+    .bind(has_q)
+    .bind(pattern)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
+}
+
 /// One known release by id, if it exists. The dashboard uses this to
 /// validate watch form posts before touching the watch list.
 pub async fn get_known_release(
@@ -732,6 +943,39 @@ pub async fn latest_completed_check_run(
     Ok(finished_at)
 }
 
+/// Series-list status filter for `GET /series?state=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeriesStateFilter {
+    /// Default: not ignored and not archived.
+    Active,
+    Ignored,
+    Archived,
+    /// Every series, including ignored and archived.
+    All,
+}
+
+impl SeriesStateFilter {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("ignored") => Self::Ignored,
+            Some("archived") => Self::Archived,
+            Some("") | Some("all") => Self::All,
+            // Absent or "active" (and anything unknown) keeps the historical
+            // default: hide ignored/archived unless asked.
+            _ => Self::Active,
+        }
+    }
+
+    pub fn as_query_value(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Ignored => "ignored",
+            Self::Archived => "archived",
+            Self::All => "all",
+        }
+    }
+}
+
 /// Every tracked series with its release outlook, sorted by next release date
 /// (soonest first, series with nothing scheduled after, then by name):
 /// distinct owned-book authors, the soonest scheduled (future) upcoming
@@ -771,6 +1015,115 @@ pub async fn list_series_overview(
     .await?;
 
     Ok(rows)
+}
+
+/// Paginated series overview for the dashboard. `q` is an optional escaped
+/// `LIKE` pattern matched against series name, authors, and next-title.
+/// `hide_unscheduled` keeps only series with a future dated next release.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_series_overview_page(
+    pool: &SqlitePool,
+    today: NaiveDate,
+    q: Option<&str>,
+    state: SeriesStateFilter,
+    hide_unscheduled: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<super::models::SeriesOverview>, i64), QueryError> {
+    let pattern = q.unwrap_or("");
+    let has_q = q.is_some();
+    let state_key = state.as_query_value();
+
+    let select_body = r#"
+        SELECT
+            s.id,
+            s.abs_name,
+            s.match_status,
+            s.archived_at,
+            (SELECT GROUP_CONCAT(DISTINCT ob.author)
+               FROM owned_books ob
+              WHERE ob.series_id = s.id AND ob.author IS NOT NULL) AS authors,
+            (SELECT kr.title FROM known_releases kr
+              WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                AND kr.release_date IS NOT NULL
+                AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
+                AND kr.release_date > ?1
+              ORDER BY kr.release_date ASC LIMIT 1) AS next_title,
+            (SELECT kr.release_date FROM known_releases kr
+              WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                AND kr.release_date IS NOT NULL
+                AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
+                AND kr.release_date > ?1
+              ORDER BY kr.release_date ASC LIMIT 1) AS next_release_date,
+            (SELECT MAX(kr.release_date) FROM known_releases kr
+              WHERE kr.series_id = s.id
+                AND kr.release_date IS NOT NULL
+                AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
+                AND kr.release_date <= ?1) AS last_release_date
+        FROM series s
+    "#;
+
+    let where_sql = r#"
+        WHERE (
+            (?2 = 'all')
+            OR (?2 = 'active' AND s.match_status != 'ignored' AND s.archived_at IS NULL)
+            OR (?2 = 'ignored' AND s.match_status = 'ignored' AND s.archived_at IS NULL)
+            OR (?2 = 'archived' AND s.archived_at IS NOT NULL)
+          )
+          AND (
+            NOT ?3
+            OR EXISTS (
+              SELECT 1 FROM known_releases kr
+              WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                AND kr.release_date IS NOT NULL
+                AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
+                AND kr.release_date > ?1
+            )
+          )
+          AND (
+            NOT ?4
+            OR s.abs_name LIKE ?5 ESCAPE '\'
+            OR IFNULL((SELECT GROUP_CONCAT(DISTINCT ob.author)
+                         FROM owned_books ob
+                        WHERE ob.series_id = s.id AND ob.author IS NOT NULL), '')
+                LIKE ?5 ESCAPE '\'
+            OR IFNULL((SELECT kr.title FROM known_releases kr
+                        WHERE kr.series_id = s.id AND kr.status = 'upcoming'
+                          AND kr.release_date IS NOT NULL
+                          AND CAST(strftime('%Y', kr.release_date) AS INTEGER) >= 1000
+                          AND kr.release_date > ?1
+                        ORDER BY kr.release_date ASC LIMIT 1), '')
+                LIKE ?5 ESCAPE '\'
+          )
+    "#;
+
+    let (total,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM series s {where_sql}"))
+        .bind(today)
+        .bind(state_key)
+        .bind(hide_unscheduled)
+        .bind(has_q)
+        .bind(pattern)
+        .fetch_one(pool)
+        .await?;
+
+    let rows = sqlx::query_as::<_, super::models::SeriesOverview>(&format!(
+        "{select_body}
+         {where_sql}
+         ORDER BY next_release_date IS NULL, next_release_date ASC,
+                  s.abs_name COLLATE NOCASE
+         LIMIT ?6 OFFSET ?7"
+    ))
+    .bind(today)
+    .bind(state_key)
+    .bind(hide_unscheduled)
+    .bind(has_q)
+    .bind(pattern)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
 }
 
 /// Ids of series that have an upcoming release scheduled strictly after
@@ -828,6 +1181,20 @@ fn split_author_names(joined: &str) -> Vec<String> {
 /// and whether the user is watching them. A stored author of "A, B" counts
 /// as two names, matching the author column. Sorted case-insensitively.
 pub async fn list_authors(pool: &SqlitePool) -> Result<Vec<AuthorSummary>, QueryError> {
+    let (authors, _) = list_authors_page(pool, None, 10_000, 0).await?;
+    Ok(authors)
+}
+
+/// Authors list with optional name search and pagination. Author names are
+/// split out of ABS's comma-joined `owned_books.author` values in Rust (same
+/// as the dashboard column), then filtered/sorted/paginated. `q` is a plain
+/// needle (not a LIKE pattern); matching is case-insensitive substring.
+pub async fn list_authors_page(
+    pool: &SqlitePool,
+    q: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<AuthorSummary>, i64), QueryError> {
     let rows: Vec<(i64, String)> = sqlx::query_as(
         r#"
         SELECT series_id, author FROM owned_books
@@ -838,10 +1205,19 @@ pub async fn list_authors(pool: &SqlitePool) -> Result<Vec<AuthorSummary>, Query
     .await?;
 
     let watched = watched_author_keys(pool).await?;
+    let needle = q
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
     let mut grouped: std::collections::HashMap<String, (String, std::collections::HashSet<i64>)> =
         std::collections::HashMap::new();
     for (series_id, author) in rows {
         for name in split_author_names(&author) {
+            if let Some(needle) = needle.as_deref()
+                && !name.to_lowercase().contains(needle)
+            {
+                continue;
+            }
             let key = name.to_lowercase();
             let entry = grouped
                 .entry(key)
@@ -859,7 +1235,82 @@ pub async fn list_authors(pool: &SqlitePool) -> Result<Vec<AuthorSummary>, Query
         })
         .collect();
     authors.sort_by_key(|author| author.name.to_lowercase());
-    Ok(authors)
+    let total = authors.len() as i64;
+    let start = offset.max(0) as usize;
+    let end = if limit == i64::MAX {
+        authors.len()
+    } else {
+        start
+            .saturating_add(limit.max(0) as usize)
+            .min(authors.len())
+    };
+    let page = if start >= authors.len() {
+        Vec::new()
+    } else {
+        authors.drain(start..end).collect()
+    };
+    Ok((page, total))
+}
+
+/// Paginated unmatched + overridden series for the review queue. `q` is an
+/// optional escaped `LIKE` pattern matched against series name and authors.
+pub async fn list_unmatched_page(
+    pool: &SqlitePool,
+    q: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<Series>, i64), QueryError> {
+    let pattern = q.unwrap_or("");
+    let has_q = q.is_some();
+
+    let (total,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*) FROM series s
+        LEFT JOIN (
+            SELECT series_id, GROUP_CONCAT(DISTINCT author) AS authors
+            FROM owned_books WHERE author IS NOT NULL GROUP BY series_id
+        ) a ON a.series_id = s.id
+        WHERE s.archived_at IS NULL
+          AND s.match_status IN ('unmatched', 'overridden')
+          AND (
+            NOT ?1
+            OR s.abs_name LIKE ?2 ESCAPE '\'
+            OR IFNULL(a.authors, '') LIKE ?2 ESCAPE '\'
+          )
+        "#,
+    )
+    .bind(has_q)
+    .bind(pattern)
+    .fetch_one(pool)
+    .await?;
+
+    let rows = sqlx::query_as::<_, Series>(
+        r#"
+        SELECT s.* FROM series s
+        LEFT JOIN (
+            SELECT series_id, GROUP_CONCAT(DISTINCT author) AS authors
+            FROM owned_books WHERE author IS NOT NULL GROUP BY series_id
+        ) a ON a.series_id = s.id
+        WHERE s.archived_at IS NULL
+          AND s.match_status IN ('unmatched', 'overridden')
+          AND (
+            NOT ?1
+            OR s.abs_name LIKE ?2 ESCAPE '\'
+            OR IFNULL(a.authors, '') LIKE ?2 ESCAPE '\'
+          )
+        ORDER BY CASE s.match_status WHEN 'unmatched' THEN 0 ELSE 1 END,
+                 s.abs_name COLLATE NOCASE
+        LIMIT ?3 OFFSET ?4
+        "#,
+    )
+    .bind(has_q)
+    .bind(pattern)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
 }
 
 /// Lowercased names currently on the author watch list.
@@ -2064,5 +2515,105 @@ mod tests {
             finished[0].errors.as_deref(),
             Some(r#"["series X failed"]"#)
         );
+    }
+
+    #[tokio::test]
+    async fn upcoming_page_window_includes_undated_and_excludes_far_future() {
+        let pool = test_pool().await;
+        let today = chrono::Utc::now().date_naive();
+        let series = upsert_series(&pool, "abs-1", "Window Series", false)
+            .await
+            .expect("series");
+        set_series_match(
+            &pool,
+            series.id,
+            Some("1"),
+            None,
+            None,
+            MatchStatus::Matched,
+        )
+        .await
+        .expect("match");
+        upsert_known_release(
+            &pool,
+            series.id,
+            "hc-near",
+            "Near",
+            Some(1.0),
+            Some(today + chrono::Duration::days(10)),
+            ReleaseStatus::Upcoming,
+            None,
+        )
+        .await
+        .expect("near");
+        upsert_known_release(
+            &pool,
+            series.id,
+            "hc-far",
+            "Far",
+            Some(2.0),
+            Some(today + chrono::Duration::days(120)),
+            ReleaseStatus::Upcoming,
+            None,
+        )
+        .await
+        .expect("far");
+        upsert_known_release(
+            &pool,
+            series.id,
+            "hc-undated",
+            "Undated",
+            Some(3.0),
+            None,
+            ReleaseStatus::Upcoming,
+            None,
+        )
+        .await
+        .expect("undated");
+
+        let (rows, total) =
+            list_upcoming_releases_page(&pool, None, false, Some(90), None, 50, 0, today)
+                .await
+                .expect("windowed");
+        assert_eq!(total, 2);
+        let titles: Vec<_> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Near", "Undated"]);
+
+        let (all, all_total) =
+            list_upcoming_releases_page(&pool, None, true, None, None, 50, 0, today)
+                .await
+                .expect("all");
+        assert_eq!(all_total, 3);
+        assert_eq!(all.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn series_overview_page_searches_and_paginates() {
+        let pool = test_pool().await;
+        let today = chrono::Utc::now().date_naive();
+        for (id, name) in [("a", "Alpha"), ("b", "Beta"), ("c", "Gamma")] {
+            upsert_series(&pool, id, name, false).await.expect("series");
+        }
+
+        let (rows, total) = list_series_overview_page(
+            &pool,
+            today,
+            Some("%et%"),
+            SeriesStateFilter::All,
+            false,
+            50,
+            0,
+        )
+        .await
+        .expect("search");
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].abs_name, "Beta");
+
+        let (page, total) =
+            list_series_overview_page(&pool, today, None, SeriesStateFilter::All, false, 2, 0)
+                .await
+                .expect("page");
+        assert_eq!(total, 3);
+        assert_eq!(page.len(), 2);
     }
 }

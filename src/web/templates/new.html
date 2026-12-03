@@ -4,13 +4,22 @@
 
 {% block content %}
 <h1>New releases</h1>
-<p class="lede">Released books you don't own yet, newest first.</p>
+<p class="lede">Released books you don't own yet, newest first. By default this shows the last 90 days, plus books without a usable release date. Switch to All for the full list.</p>
+
+<form class="filter-bar" method="get" action="/new">
+  <input type="hidden" name="window" value="{% if window_all %}all{% else %}90{% endif %}">
+  <input type="hidden" name="per_page" value="{{ pager.per_page }}">
+  <input type="search" name="q" value="{{ pager.q }}" placeholder="Search series, author, or title&hellip;" aria-label="Search releases">
+  <div class="window-toggle" role="group" aria-label="Date window">
+    <a class="{% if !window_all %}is-current{% endif %}" href="{{ window_default_href|safe }}">Last 90 days</a>
+    <a class="{% if window_all %}is-current{% endif %}" href="{{ window_all_href|safe }}">All</a>
+  </div>
+  <button type="submit" class="ghost">Search</button>
+</form>
+
 {% if rows.is_empty() %}
-<p class="empty">No new releases — your library is up to date.</p>
+<p class="empty">{% if !pager.q.is_empty() || window_all %}No matching new releases.{% else %}No new releases in the last 90 days. Try All, or widen your search.{% endif %}</p>
 {% else %}
-<div class="filter-bar">
-  <input type="search" data-filter="new-table" placeholder="Filter by series or author&hellip;" aria-label="Filter releases">
-</div>
 <div class="table-scroll">
 <table id="new-table">
   <thead>
@@ -18,7 +27,7 @@
   </thead>
   <tbody>
   {% for row in rows %}
-  <tr data-search="{{ row.series }} {{ row.author }}">
+  <tr>
     <td data-label="Series">
       <a href="{{ row.series_url }}">{{ row.series }}</a>
       {% if !row.hardcover_url.is_empty() %}
@@ -45,5 +54,6 @@
   </tbody>
 </table>
 </div>
+{% include "pager.html" %}
 {% endif %}
 {% endblock %}

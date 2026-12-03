@@ -5,12 +5,16 @@
 {% block content %}
 <h1>Authors</h1>
 <p class="lede">Everyone Audiobookshelf has on a book you own in a tracked series. Watch an author to put a star next to their name everywhere it appears.</p>
+
+<form class="filter-bar" method="get" action="/authors">
+  <input type="hidden" name="per_page" value="{{ pager.per_page }}">
+  <input type="search" name="q" value="{{ pager.q }}" placeholder="Search authors&hellip;" aria-label="Search authors">
+  <button type="submit" class="ghost">Search</button>
+</form>
+
 {% if rows.is_empty() %}
-<p class="empty">No authors yet. Run a check to sync books from Audiobookshelf.</p>
+<p class="empty">{% if !pager.q.is_empty() %}No authors match this search.{% else %}No authors yet. Run a check to sync books from Audiobookshelf.{% endif %}</p>
 {% else %}
-<div class="filter-bar">
-  <input type="search" data-filter="authors-table" placeholder="Filter by author&hellip;" aria-label="Filter authors">
-</div>
 <div class="table-scroll">
 <table id="authors-table">
   <thead>
@@ -18,7 +22,7 @@
   </thead>
   <tbody>
   {% for row in rows %}
-  <tr data-search="{{ row.name }}"{% if row.watched %} class="row-watched"{% endif %}>
+  <tr{% if row.watched %} class="row-watched"{% endif %}>
     <td class="title-cell" data-label="Author">
       {% if row.watched %}{% include "star.html" %}{% endif %}
       <a href="{{ row.href }}">{{ row.name }}</a>
@@ -44,5 +48,6 @@
   </tbody>
 </table>
 </div>
+{% include "pager.html" %}
 {% endif %}
 {% endblock %}
