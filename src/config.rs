@@ -104,6 +104,10 @@ impl CheckConfig {
 pub struct DashboardConfig {
     pub enabled: bool,
     pub bind: String,
+    /// IANA timezone name for dashboard timestamps (e.g. "America/Denver").
+    /// Empty means the host's local timezone.
+    #[serde(default)]
+    pub timezone: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +273,13 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
         ));
     }
 
+    let timezone = config.dashboard.timezone.trim();
+    if !timezone.is_empty() && timezone.parse::<chrono_tz::Tz>().is_err() {
+        problems.push(format!(
+            "dashboard.timezone is not a recognized IANA timezone: {timezone:?}"
+        ));
+    }
+
     if config.notify.ntfy.enabled {
         if config.notify.ntfy.server.trim().is_empty() {
             problems.push("notify.ntfy.server is required when notify.ntfy.enabled = true".into());
@@ -365,6 +376,7 @@ mod tests {
             dashboard: DashboardConfig {
                 enabled: true,
                 bind: "127.0.0.1:8091".into(),
+                timezone: String::new(),
             },
             notify: NotifyConfig {
                 ntfy: NtfyConfig {

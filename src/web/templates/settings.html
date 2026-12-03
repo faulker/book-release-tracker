@@ -33,7 +33,11 @@
 </style>
 
 <h1>Settings</h1>
-<p class="lede">Edits <code>{{ config_path }}</code> directly. Saved changes take effect the next time the daemon starts; comments in the file are not preserved.</p>
+<p class="lede">Edits <code>{{ config_path }}</code> directly. Comments in the file are not preserved on save.</p>
+<div class="flash" role="note">
+  <strong>Changes apply after the daemon restarts.</strong>
+  Saving updates the config file only; the running process keeps its current settings until you restart it.
+</div>
 
 {% if !flash.is_empty() %}
 <p class="flash">{{ flash }}</p>
@@ -139,11 +143,17 @@
   <fieldset>
     <legend>Dashboard</legend>
     <div class="field">
-      <label class="check"><input type="checkbox" name="dashboard_enabled" value="1" {% if dashboard_enabled %}checked{% endif %}> Enabled</label>
+      <label class="check"><input type="checkbox" id="dashboard_enabled" name="dashboard_enabled" value="1" {% if dashboard_enabled %}checked{% endif %}> Enabled</label>
+      <span class="hint">Unchecking this and saving will lock you out of the dashboard after the next restart until you re-enable it in <code>config.toml</code>.</span>
     </div>
     <div class="field">
       <label for="dashboard_bind">Bind address</label>
       <input type="text" id="dashboard_bind" name="dashboard_bind" value="{{ dashboard_bind }}" required>
+    </div>
+    <div class="field">
+      <label for="dashboard_timezone">Timezone</label>
+      <input type="text" id="dashboard_timezone" name="dashboard_timezone" value="{{ dashboard_timezone }}" placeholder="system local" {% if error_fields.contains("dashboard_timezone") %}aria-invalid="true"{% endif %}>
+      <span class="hint">IANA name such as <code>America/Denver</code>. Leave blank to use the host's local timezone for Status timestamps.</span>
     </div>
   </fieldset>
 
@@ -219,4 +229,22 @@
     <button type="submit">Save settings</button>
   </div>
 </form>
+<script>
+  // Warn before saving with Dashboard -> Enabled unchecked: that locks the
+  // user out after the next restart (no dashboard auth, but no UI either).
+  {
+    const form = document.querySelector("form.settings");
+    const enabled = document.getElementById("dashboard_enabled");
+    if (form && enabled) {
+      form.addEventListener("submit", (event) => {
+        if (event.submitter && event.submitter.getAttribute("formaction")) return;
+        if (enabled.checked) return;
+        const ok = confirm(
+          "Disable the dashboard? After the next daemon restart you will not be able to open this UI until you set dashboard.enabled = true in config.toml."
+        );
+        if (!ok) event.preventDefault();
+      });
+    }
+  }
+</script>
 {% endblock %}

@@ -30,6 +30,8 @@ run_timeout_mins = 120          # cancel a check run (status timed_out) after th
 [dashboard]
 enabled = true                   # daemon mode only
 bind = "127.0.0.1:8091"        # use "0.0.0.0:8091" to allow external access
+timezone = ""                    # IANA name for dashboard timestamps
+                                 # (e.g. "America/Denver"). Empty = system local.
 
 [notify.ntfy]
 enabled = false

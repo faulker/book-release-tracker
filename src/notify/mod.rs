@@ -361,6 +361,7 @@ mod tests {
             dashboard: DashboardConfig {
                 enabled: false,
                 bind: "127.0.0.1:8091".into(),
+                timezone: String::new(),
             },
             notify: NotifyConfig {
                 ntfy: NtfyConfig {

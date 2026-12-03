@@ -53,16 +53,17 @@ enabled = true      # optional enrichment (narrator/runtime/summary) via Audnexu
 region = "us"        # Audnexus storefront region
 
 [check]
-interval_minutes = 360        # daemon mode only: time between checks
+interval_days = 7             # daemon mode only: days between scheduled checks
+                              # (dashboard offers daily/weekly/monthly presets)
 db_path = "book-tracker.db"   # SQLite file (or ":memory:")
 run_timeout_mins = 120        # cancel a check that runs longer than this and record
                               # it as timed_out on the dashboard. 0 = no limit.
-scan_cooldown_days = 14       # skip scheduled scans while a completed scan is
-                              # younger than this; manual runs always scan. 0 disables.
 
 [dashboard]
 enabled = true               # daemon mode only
 bind = "127.0.0.1:8091"
+timezone = ""                # IANA name for Status timestamps (e.g. "America/Denver");
+                             # empty = system local time
 
 [notify.ntfy]
 enabled = false
@@ -131,9 +132,7 @@ Load it with `launchctl load ~/Library/LaunchAgents/com.example.book-release-tra
 
 ### `daemon`: continuous mode
 
-Runs a full check immediately, then a partial check every `check.interval_minutes` (series with a book already scheduled for a future date are skipped until that date passes), and serves the web dashboard (if `dashboard.enabled`) at `dashboard.bind` (default `http://127.0.0.1:8091`) until it receives ctrl-c, at which point it finishes any in-flight check before exiting.
-
-Scheduled scans additionally honor a cooldown: while a completed scan is younger than `check.scan_cooldown_days` (default 14), interval ticks skip the scan and only process watch-list reminders. Manual runs (the dashboard's Run buttons or the `check` subcommand) always scan.
+Runs a full check immediately, then a partial check every `check.interval_days` (series with a book already scheduled for a future date are skipped until that date passes), and serves the web dashboard (if `dashboard.enabled`) at `dashboard.bind` (default `http://127.0.0.1:8091`) until it receives ctrl-c, at which point it finishes any in-flight check before exiting.
 
 ```sh
 book-release-tracker --config /path/to/config.toml daemon
@@ -144,16 +143,16 @@ On startup it prints the check interval and the dashboard URL. Logs default to `
 Dashboard pages:
 
 - `/` : redirects to `/watchlist`, the default page
-- `/status` : recent check-run history, headline counts, and "Run check" (partial) / "Run full scan" buttons (skipped if a check is already running or queued)
+- `/status` : recent check-run history (timestamps in `dashboard.timezone` or system local), headline counts (unmatched vs overridden called out separately), next scheduled check estimate, and "Run check" (partial) / "Run full scan" buttons with a confirm step (skipped if a check is already running or queued)
 - `/series` : every tracked series sorted by next release date (soonest first, unscheduled last) with author, match status, the next scheduled release, and (when nothing is scheduled) its last release date; each series name links to its detail page, each author links to that author's page (watched authors are starred), each row has an ignore/unignore button, a search box filters by series or author, a toggle hides series without a scheduled release, and a status filter shows all, ignored, not-ignored, or archived series (ignored and archived ones are shaded and hidden by default)
 - `/authors` : every author Audiobookshelf stored on a book you own in a tracked series, with a Watch button. Watching an author puts a star next to their name on Series, Upcoming, New, the series and author pages, the watchlist, and Unmatched
 - `/authors/{name}` : that author's current and upcoming books in series you track. A watched author is starred in the heading. Books in a series that has a watch are highlighted. The page also links to an Audible search for the author
-- `/upcoming` : releases with a future date, soonest first, filterable by series or author; each row links the series to its Hardcover page, the author to their page in this app, and (when an ASIN is known) the title to its Audible page. A star next to an author marks a watched author. Each row has a Watch button that opens a popup asking how many days before or after release to remind you; watched rows are tinted, and a filter narrows the list to watched or unwatched releases
-- `/series/{id}` : one series' upcoming and released books (owned ones marked), with the series' authors (watched ones starred) under the title, Watch buttons on upcoming books, and a form to change its Hardcover match by pasting a series URL or id
+- `/upcoming` : upcoming books (including undated ones), soonest first, filterable by series or author; each row links the series to its local detail page (with a secondary Hardcover icon when a slug is known), the author to their page in this app, and (when an ASIN is known) the title to its Audible page. A star next to an author marks a watched author. Each row has a Watch button that opens a popup asking how many days before or after release to remind you; watched rows are tinted, and a filter narrows the list to watched or unwatched releases
+- `/series/{id}` : one series' upcoming books (sorted by release date, soonest first) and released books (owned ones marked), with the series' authors (watched ones starred) under the title, Watch buttons on upcoming books, and a form to change its Hardcover match by pasting a series URL or id
 - `/new` : recently released books, filterable by series or author, with the same series, author, and title links as `/upcoming`, and the same star next to a watched author
-- `/watchlist` : releases you're watching, with their authors (watched ones starred), reminder window (editable until the reminder is sent), and a remove button; a reminder fires once per watch, through every enabled notification channel, on the day `release_date` plus/minus the configured day offset (e.g. 1 day before, or 7 days after for audiobooks that lag the print date). It does not fire again, and it does not fire if that day has already passed (including after a restart)
+- `/watchlist` : pending reminders and a separate History section for ones already sent; series name and title link to the local series page (Hardcover is a secondary icon). Reminder controls read "Remind me N day(s) before/after release"; undated books explain that the reminder waits for a date. Remove asks for confirmation
 - `/unmatched` : series the matcher couldn't resolve, plus series you matched by hand (so a wrong id can be corrected), with each series' authors (watched ones starred) and a form that takes a Hardcover series id or a pasted `https://hardcover.app/series/{slug}` URL (resolved to its id on save), or tick "ignore" to stop trying; saving an id syncs that series with Hardcover right away (dropping books from a previous match), and new books are announced on the next check
-- `/settings` : edit every `config.toml` field from the browser; saving validates and rewrites the file atomically (comments are not preserved), and changes take effect the next time the daemon starts. Secret fields never display their stored value; leave one blank to keep it, or type a new value to replace it. Env var overrides (`BRT_*`) still win at startup. The ntfy and email sections each have a button that sends a test message with the values currently in the form, without saving
+- `/settings` : edit every `config.toml` field from the browser; saving validates and rewrites the file atomically (comments are not preserved), and a prominent note reminds you that changes take effect the next time the daemon starts. Disabling the dashboard requires confirmation (it locks you out after restart). Secret fields never display their stored value; leave one blank to keep it, or type a new value to replace it. Env var overrides (`BRT_*`) still win at startup. The ntfy and email sections each have a button that sends a test message with the values currently in the form, without saving
 
 Form errors (a bad id, a failed Hardcover lookup or sync) return you to the same page with a dismissable popover rather than an error page.
 
