@@ -157,6 +157,9 @@ pub struct WatchedRelease {
     pub remind_offset_days: i64,
     pub reminder_notified_at: Option<DateTime<Utc>>,
     pub series_name: String,
+    /// Hardcover series slug when known; used for an outbound link on the
+    /// watchlist. Absent when the series was never matched with a slug.
+    pub hardcover_slug: Option<String>,
     pub title: String,
     pub position: Option<f64>,
     pub release_date: Option<NaiveDate>,

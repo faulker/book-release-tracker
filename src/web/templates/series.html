@@ -49,7 +49,7 @@
         <button type="submit" class="quiet">Unignore</button>
         {% else %}
         <input type="hidden" name="action" value="ignore">
-        <button type="submit" class="quiet">Ignore</button>
+        <button type="submit" class="quiet danger" onclick="return confirm('Ignore this series? It will be hidden from Upcoming, New, and Unmatched.');">Ignore</button>
         {% endif %}
       </form>
     </td>

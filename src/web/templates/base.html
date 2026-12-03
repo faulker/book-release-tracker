@@ -148,8 +148,19 @@
       background: transparent; color: var(--muted-foreground); border-color: transparent;
       min-height: 2rem; padding: 0.2rem 0.65rem; font-weight: 500;
     }
+    /* Neutral hover for Watch / Update / Unwatch; red is reserved for .danger. */
     button.quiet:hover { background: var(--accent); color: var(--foreground); }
+    button.danger { color: var(--muted-foreground); }
+    button.danger:hover {
+      background: color-mix(in oklch, var(--destructive) 12%, transparent);
+      color: var(--destructive);
+    }
     button.icon { padding: 0.3rem; min-width: 2rem; }
+    a.ext-link {
+      display: inline-flex; align-items: center; margin-left: 0.3rem;
+      color: var(--muted-foreground); text-decoration: none; vertical-align: -0.1em;
+    }
+    a.ext-link:hover { color: var(--foreground); }
 
     input[type="text"], input[type="search"], input[type="number"],
     input[type="password"], input[type="url"], select {

@@ -35,6 +35,9 @@ pub struct AppState {
     /// Path to `config.toml`; the settings page reads and rewrites it.
     /// Changes take effect on the next daemon start, not live.
     pub config_path: PathBuf,
+    /// IANA timezone for dashboard timestamps; empty means system local.
+    /// Taken from `dashboard.timezone` at daemon start.
+    pub timezone: String,
     /// Metadata source for resolving pasted series page URLs to ids on the
     /// override form. `None` disables URL input (ids still work).
     pub metadata: Option<Arc<dyn MetadataSource>>,

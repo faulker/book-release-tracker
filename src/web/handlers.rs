@@ -10,7 +10,7 @@ use axum::Form;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use serde::Deserialize;
 
 use crate::checker::{self, ScanMode};
@@ -53,11 +53,14 @@ pub struct IndexTemplate {
     flash: String,
     /// Human-friendly interval phrase, e.g. "every week".
     interval_label: String,
+    /// Next scheduled check, or "in progress" / "pending first check".
+    next_check_label: String,
     series_count: usize,
     upcoming_count: usize,
     new_count: usize,
     watched_count: usize,
     unmatched_count: usize,
+    overridden_count: usize,
     runs: Vec<RunRow>,
 }
 
@@ -91,29 +94,42 @@ pub async fn index(
     let upcoming_count = queries::list_upcoming_releases(&state.pool).await?.len();
     let new_count = queries::list_new_releases(&state.pool).await?.len();
     let watched_count = queries::watched_release_ids(&state.pool).await?.len();
+    // Match the Unmatched page: it lists both unmatched and hand-overridden.
     let unmatched_count = queries::get_series_by_match_status(&state.pool, MatchStatus::Unmatched)
         .await?
         .len();
+    let overridden_count =
+        queries::get_series_by_match_status(&state.pool, MatchStatus::Overridden)
+            .await?
+            .len();
 
     let flash = match query.flash.as_deref() {
         Some(FLASH_ALREADY_RUNNING) => "A check is already running or queued.".to_string(),
         _ => String::new(),
     };
 
+    let next_check_label = next_check_label(&runs, state.interval, &state.timezone);
+
     Ok(IndexTemplate {
         flash,
         interval_label: fmt_interval_days(state.interval.as_secs() / 86_400),
+        next_check_label,
         series_count,
         upcoming_count,
         new_count,
         watched_count,
         unmatched_count,
+        overridden_count,
         runs: runs
             .iter()
             .map(|run| RunRow {
                 status: run_status_label(run.status),
-                started_at: fmt_time(&run.started_at),
-                finished_at: run.finished_at.as_ref().map(fmt_time).unwrap_or_default(),
+                started_at: fmt_time(&run.started_at, &state.timezone),
+                finished_at: run
+                    .finished_at
+                    .as_ref()
+                    .map(|time| fmt_time(time, &state.timezone))
+                    .unwrap_or_default(),
                 series_checked: run.series_checked,
                 events_found: run.events_found,
                 errors: fmt_errors(run.errors.as_deref()),
@@ -130,8 +146,10 @@ struct ReleaseRow {
     id: i64,
     watched: bool,
     series: String,
-    /// Hardcover series page; empty when the series has no stored slug.
+    /// In-app series detail page (`/series/{id}`).
     series_url: String,
+    /// Hardcover series page; empty when the series has no stored slug.
+    hardcover_url: String,
     /// Comma-joined author names, feeding the client-side text filter.
     author: String,
     /// One display link per author. `url` is the in-app author page.
@@ -161,9 +179,16 @@ pub struct UpcomingTemplate {
 }
 
 /// `GET /upcoming`: releases with status `upcoming`, soonest first, unknown
-/// dates last.
+/// (and bogus) dates last.
 pub async fn upcoming(State(state): State<AppState>) -> Result<UpcomingTemplate, WebError> {
-    let releases = queries::list_upcoming_releases(&state.pool).await?;
+    let mut releases = queries::list_upcoming_releases(&state.pool).await?;
+    // SQL orders by raw dates; re-sort so year-0013-style noise lands last.
+    releases.sort_by(|a, b| {
+        cmp_date_asc(
+            plausible_date(a.release_date),
+            plausible_date(b.release_date),
+        )
+    });
     let rows = release_rows(&state.pool, &releases).await?;
     Ok(UpcomingTemplate { rows })
 }
@@ -177,7 +202,13 @@ pub struct NewTemplate {
 
 /// `GET /new`: releases with status `released`, newest first.
 pub async fn new_releases(State(state): State<AppState>) -> Result<NewTemplate, WebError> {
-    let releases = queries::list_new_releases(&state.pool).await?;
+    let mut releases = queries::list_new_releases(&state.pool).await?;
+    releases.sort_by(|a, b| {
+        cmp_date_desc(
+            plausible_date(a.release_date),
+            plausible_date(b.release_date),
+        )
+    });
     let rows = release_rows(&state.pool, &releases).await?;
     Ok(NewTemplate { rows })
 }
@@ -210,7 +241,8 @@ async fn release_rows(
                 id: release.id,
                 watched: watched.contains(&release.id),
                 series,
-                series_url: series_url(slug.as_deref()),
+                series_url: local_series_url(release.series_id),
+                hardcover_url: hardcover_series_url(slug.as_deref()),
                 author: authors
                     .get(&release.series_id)
                     .map(|joined| fmt_authors(joined))
@@ -219,21 +251,20 @@ async fn release_rows(
                 title: release.title.clone(),
                 book_url: book_url(release.asin.as_deref()),
                 position: fmt_position(release.position),
-                release_date: release
-                    .release_date
-                    .map(|date| date.to_string())
-                    .unwrap_or_else(|| "unknown".to_string()),
-                when: release
-                    .release_date
-                    .map(|date| fmt_days_until(days_until(today, date)))
-                    .unwrap_or_default(),
+                release_date: fmt_release_date(release.release_date),
+                when: fmt_when(today, release.release_date),
             }
         })
         .collect())
 }
 
+/// In-app series detail page for a known series id.
+fn local_series_url(series_id: i64) -> String {
+    format!("/series/{series_id}")
+}
+
 /// Hardcover series page URL, or empty when no slug is stored.
-fn series_url(slug: Option<&str>) -> String {
+fn hardcover_series_url(slug: Option<&str>) -> String {
     slug.map(|slug| format!("https://hardcover.app/series/{slug}"))
         .unwrap_or_default()
 }
@@ -304,7 +335,10 @@ fn percent_encode(value: &str) -> String {
 #[derive(Template, WebTemplate)]
 #[template(path = "watchlist.html")]
 pub struct WatchlistTemplate {
+    /// Pending reminders (not yet sent).
     rows: Vec<WatchRow>,
+    /// Reminders that have already fired.
+    history: Vec<WatchRow>,
 }
 
 /// One watched release, pre-formatted for the watchlist table. The signed
@@ -313,46 +347,60 @@ pub struct WatchlistTemplate {
 struct WatchRow {
     id: i64,
     series: String,
+    series_url: String,
+    hardcover_url: String,
     authors: Vec<AuthorLink>,
     title: String,
     position: String,
     release_date: String,
     when: String,
+    /// True when the release has no usable date; the reminder cannot fire yet.
+    date_unknown: bool,
     remind_days: i64,
     remind_after: bool,
     reminded: bool,
 }
 
-/// `GET /watchlist`: every watched release, soonest first.
+/// `GET /watchlist`: pending watches first, then already-sent history.
 pub async fn watchlist(State(state): State<AppState>) -> Result<WatchlistTemplate, WebError> {
-    let watches = queries::list_watched_releases(&state.pool).await?;
+    let mut watches = queries::list_watched_releases(&state.pool).await?;
     let authors = queries::authors_by_series(&state.pool).await?;
     let watched_authors = queries::watched_author_keys(&state.pool).await?;
 
     let today = Utc::now().date_naive();
-    Ok(WatchlistTemplate {
-        rows: watches
-            .into_iter()
-            .map(|watch| WatchRow {
-                id: watch.known_release_id,
-                series: watch.series_name,
-                authors: series_author_links(&authors, watch.series_id, &watched_authors),
-                title: watch.title,
-                position: fmt_position(watch.position),
-                release_date: watch
-                    .release_date
-                    .map(|date| date.to_string())
-                    .unwrap_or_else(|| "unknown".to_string()),
-                when: watch
-                    .release_date
-                    .map(|date| fmt_days_until(days_until(today, date)))
-                    .unwrap_or_default(),
-                remind_days: watch.remind_offset_days.abs(),
-                remind_after: watch.remind_offset_days > 0,
-                reminded: watch.reminder_notified_at.is_some(),
-            })
-            .collect(),
-    })
+    let mut rows = Vec::new();
+    let mut history = Vec::new();
+    // SQL orders by raw dates; re-sort so year-0013-style noise lands last.
+    watches.sort_by(|a, b| {
+        cmp_date_asc(
+            plausible_date(a.release_date),
+            plausible_date(b.release_date),
+        )
+    });
+    for watch in watches {
+        let date_unknown = plausible_date(watch.release_date).is_none();
+        let row = WatchRow {
+            id: watch.known_release_id,
+            series: watch.series_name,
+            series_url: local_series_url(watch.series_id),
+            hardcover_url: hardcover_series_url(watch.hardcover_slug.as_deref()),
+            authors: series_author_links(&authors, watch.series_id, &watched_authors),
+            title: watch.title,
+            position: fmt_position(watch.position),
+            release_date: fmt_release_date(watch.release_date),
+            when: fmt_when(today, watch.release_date),
+            date_unknown,
+            remind_days: watch.remind_offset_days.abs(),
+            remind_after: watch.remind_offset_days > 0,
+            reminded: watch.reminder_notified_at.is_some(),
+        };
+        if row.reminded {
+            history.push(row);
+        } else {
+            rows.push(row);
+        }
+    }
+    Ok(WatchlistTemplate { rows, history })
 }
 
 /// Form body for `POST /watch` and `POST /watch/remove`. `back` names the
@@ -490,6 +538,7 @@ pub struct AuthorTemplate {
 struct AuthorBookRow {
     series: String,
     series_url: String,
+    hardcover_url: String,
     title: String,
     book_url: String,
     position: String,
@@ -530,7 +579,8 @@ pub async fn author_detail(
     current_books.sort_by(|a, b| cmp_date_desc(a.release_date, b.release_date));
 
     let to_row = |book: crate::db::models::AuthorBook| AuthorBookRow {
-        series_url: series_url(
+        series_url: local_series_url(book.series_id),
+        hardcover_url: hardcover_series_url(
             series_slugs
                 .get(&book.series_id)
                 .and_then(|slug| slug.as_deref()),
@@ -538,14 +588,8 @@ pub async fn author_detail(
         series: book.series_name,
         book_url: book_url(book.asin.as_deref()),
         position: fmt_position(book.position),
-        release_date: book
-            .release_date
-            .map(|date| date.to_string())
-            .unwrap_or_else(|| "unknown".to_string()),
-        when: book
-            .release_date
-            .map(|date| fmt_days_until(days_until(today, date)))
-            .unwrap_or_default(),
+        release_date: fmt_release_date(book.release_date),
+        when: fmt_when(today, book.release_date),
         series_watched: book.series_watched,
         owned: book.status == ReleaseStatus::Owned,
         title: book.title,
@@ -671,7 +715,8 @@ pub async fn series(State(state): State<AppState>) -> Result<SeriesTemplate, Web
         rows: overview
             .into_iter()
             .map(|row| {
-                let has_next = row.next_release_date.is_some();
+                let next_date = plausible_date(row.next_release_date);
+                let has_next = next_date.is_some();
                 let authors = row.authors.as_deref().map(fmt_authors).unwrap_or_default();
                 SeriesRow {
                     id: row.id,
@@ -681,23 +726,23 @@ pub async fn series(State(state): State<AppState>) -> Result<SeriesTemplate, Web
                     ignored: row.match_status == MatchStatus::Ignored,
                     archived: row.archived_at.is_some(),
                     scheduled: if has_next { "1" } else { "0" },
-                    next_title: row.next_title.unwrap_or_default(),
-                    next_date: row
-                        .next_release_date
-                        .map(|date| date.to_string())
-                        .unwrap_or_default(),
-                    next_when: row
-                        .next_release_date
-                        .map(|date| fmt_days_until(days_until(today, date)))
-                        .unwrap_or_default(),
+                    next_title: if has_next {
+                        row.next_title.unwrap_or_default()
+                    } else {
+                        String::new()
+                    },
+                    next_date: next_date.map(|date| date.to_string()).unwrap_or_default(),
+                    next_when: fmt_when(today, row.next_release_date),
                     // Only shown when nothing is scheduled; a dash when the
                     // series has no known past release either.
                     last_release: if has_next {
                         String::new()
                     } else {
-                        row.last_release_date
-                            .map(|date| date.to_string())
-                            .unwrap_or_else(|| "—".to_string())
+                        match plausible_date(row.last_release_date) {
+                            Some(date) => date.to_string(),
+                            None if row.last_release_date.is_some() => "unknown".to_string(),
+                            None => "—".to_string(),
+                        }
                     },
                     abs_name: row.abs_name,
                 }
@@ -759,42 +804,46 @@ pub async fn series_detail(
     };
 
     let today = Utc::now().date_naive();
-    let (mut released, mut upcoming) = (Vec::new(), Vec::new());
-    for release in &releases {
-        let row = BookRow {
-            id: release.id,
-            title: release.title.clone(),
-            book_url: book_url(release.asin.as_deref()),
-            position: fmt_position(release.position),
-            release_date: release
-                .release_date
-                .map(|date| date.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
-            when: release
-                .release_date
-                .map(|date| fmt_days_until(days_until(today, date)))
-                .unwrap_or_default(),
-            owned: release.status == ReleaseStatus::Owned,
-            watched: watched.contains(&release.id),
-        };
+    let mut upcoming_books = Vec::new();
+    let mut released_books = Vec::new();
+    for release in releases {
         if release.status == ReleaseStatus::Upcoming {
-            upcoming.push(row);
+            upcoming_books.push(release);
         } else {
-            released.push(row);
+            released_books.push(release);
         }
     }
+    // Upcoming: soonest release first, unknown/bogus dates last (not series
+    // position). Released keeps reading order from the query.
+    upcoming_books.sort_by(|a, b| {
+        cmp_date_asc(
+            plausible_date(a.release_date),
+            plausible_date(b.release_date),
+        )
+    });
+
+    let to_row = |release: KnownRelease| BookRow {
+        id: release.id,
+        title: release.title,
+        book_url: book_url(release.asin.as_deref()),
+        position: fmt_position(release.position),
+        release_date: fmt_release_date(release.release_date),
+        when: fmt_when(today, release.release_date),
+        owned: release.status == ReleaseStatus::Owned,
+        watched: watched.contains(&release.id),
+    };
 
     Ok(SeriesDetailTemplate {
         id: series.id,
         status: series_status_label(series.match_status, series.archived_at.is_some()),
         ignored: series.match_status == MatchStatus::Ignored,
         archived: series.archived_at.is_some(),
-        hardcover_url: series_url(series.hardcover_slug.as_deref()),
+        hardcover_url: hardcover_series_url(series.hardcover_slug.as_deref()),
         hardcover_id,
         authors: series_author_links(&author_map, id, &watched_authors),
         abs_name: series.abs_name,
-        released,
-        upcoming,
+        released: released_books.into_iter().map(to_row).collect(),
+        upcoming: upcoming_books.into_iter().map(to_row).collect(),
     }
     .into_response())
 }
@@ -1111,6 +1160,7 @@ pub struct SettingsTemplate {
     check_run_timeout_mins: u64,
     dashboard_enabled: bool,
     dashboard_bind: String,
+    dashboard_timezone: String,
     ntfy_enabled: bool,
     ntfy_server: String,
     ntfy_topic: String,
@@ -1195,6 +1245,7 @@ fn error_field_ids(problems: &[String]) -> std::collections::HashSet<String> {
         ("notify.email.password", "email_password"),
         ("notify.email.from", "email_from"),
         ("notify.email.to", "email_to"),
+        ("dashboard.timezone", "dashboard_timezone"),
     ];
     let mut fields = std::collections::HashSet::new();
     for problem in problems {
@@ -1235,6 +1286,7 @@ fn settings_view(
         check_run_timeout_mins: config.check.run_timeout_mins,
         dashboard_enabled: config.dashboard.enabled,
         dashboard_bind: config.dashboard.bind.clone(),
+        dashboard_timezone: config.dashboard.timezone.clone(),
         ntfy_enabled: config.notify.ntfy.enabled,
         ntfy_server: config.notify.ntfy.server.clone(),
         ntfy_topic: config.notify.ntfy.topic.clone(),
@@ -1304,6 +1356,8 @@ pub struct SettingsForm {
     pub dashboard_enabled: Option<String>,
     pub dashboard_bind: String,
     #[serde(default)]
+    pub dashboard_timezone: String,
+    #[serde(default)]
     pub ntfy_enabled: Option<String>,
     #[serde(default)]
     pub ntfy_server: String,
@@ -1361,6 +1415,7 @@ fn apply_settings_form(config: &mut config::Config, form: &SettingsForm) {
 
     config.dashboard.enabled = form.dashboard_enabled.is_some();
     config.dashboard.bind = form.dashboard_bind.trim().to_string();
+    config.dashboard.timezone = form.dashboard_timezone.trim().to_string();
 
     config.notify.ntfy.enabled = form.ntfy_enabled.is_some();
     config.notify.ntfy.server = form.ntfy_server.trim().to_string();
@@ -1513,9 +1568,29 @@ pub async fn test_ntfy(
     Ok(view.into_response())
 }
 
+/// Relative "when" phrasing is only useful near today; beyond this window the
+/// absolute date is clearer (and avoids nonsense like "735569 days ago").
+const RELATIVE_DATE_WINDOW_DAYS: i64 = 60;
+
+/// Years before this are treated as unknown/bogus metadata (e.g. a German
+/// edition stamped `0013-01-01`) rather than real release dates.
+const MIN_PLAUSIBLE_RELEASE_YEAR: i32 = 1000;
+
 /// Whole days from `today` until `release` (negative once past).
 fn days_until(today: NaiveDate, release: NaiveDate) -> i64 {
     (release - today).num_days()
+}
+
+/// Drops absurdly old dates that Hardcover/ABS sometimes store; keeps None.
+fn plausible_date(date: Option<NaiveDate>) -> Option<NaiveDate> {
+    date.filter(|d| d.year() >= MIN_PLAUSIBLE_RELEASE_YEAR)
+}
+
+/// Absolute release date for tables, or "unknown" when missing/bogus.
+fn fmt_release_date(date: Option<NaiveDate>) -> String {
+    plausible_date(date)
+        .map(|date| date.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Human phrasing for a day delta: "today", "in 3 days", "2 days ago".
@@ -1526,6 +1601,37 @@ fn fmt_days_until(days: i64) -> String {
         -1 => "1 day ago".to_string(),
         d if d > 1 => format!("in {d} days"),
         d => format!("{} days ago", -d),
+    }
+}
+
+/// Relative date within ~60 days; absolute date farther out; empty when
+/// unknown/bogus (the Release date column already says "unknown").
+fn fmt_when(today: NaiveDate, date: Option<NaiveDate>) -> String {
+    let Some(date) = plausible_date(date) else {
+        return String::new();
+    };
+    let days = days_until(today, date);
+    if days.abs() <= RELATIVE_DATE_WINDOW_DAYS {
+        fmt_days_until(days)
+    } else {
+        date.to_string()
+    }
+}
+
+/// Phrases the next scheduled check from the most recent run and interval.
+fn next_check_label(
+    runs: &[crate::db::models::CheckRun],
+    interval: std::time::Duration,
+    timezone: &str,
+) -> String {
+    match runs.first() {
+        Some(run) if run.status == CheckRunStatus::Running => "in progress".to_string(),
+        Some(run) => {
+            let secs = i64::try_from(interval.as_secs()).unwrap_or(i64::MAX);
+            let next = run.started_at + chrono::Duration::seconds(secs);
+            fmt_time(&next, timezone)
+        }
+        None => "pending first check".to_string(),
     }
 }
 
@@ -1543,9 +1649,21 @@ fn fmt_position(position: Option<f64>) -> String {
     }
 }
 
-/// Formats a timestamp for the dashboard tables.
-fn fmt_time(time: &DateTime<Utc>) -> String {
-    time.format("%Y-%m-%d %H:%M UTC").to_string()
+/// Formats a timestamp for the dashboard in the configured timezone.
+/// Empty `timezone` uses the host's local zone; otherwise an IANA name.
+fn fmt_time(time: &DateTime<Utc>, timezone: &str) -> String {
+    let timezone = timezone.trim();
+    if timezone.is_empty() {
+        let local = time.with_timezone(&Local);
+        return format!("{} {}", local.format("%Y-%m-%d %H:%M"), local.format("%Z"));
+    }
+    match timezone.parse::<chrono_tz::Tz>() {
+        Ok(tz) => {
+            let stamped = time.with_timezone(&tz);
+            format!("{} {}", stamped.format("%Y-%m-%d %H:%M"), tz.name())
+        }
+        Err(_) => format!("{} UTC", time.format("%Y-%m-%d %H:%M")),
+    }
 }
 
 /// Decodes the `check_runs.errors` JSON array into one readable line;
@@ -1680,6 +1798,7 @@ mod tests {
             run_tx,
             interval: Duration::from_secs(7 * 86_400),
             config_path: write_settings_config(),
+            timezone: String::new(),
             metadata: None,
         };
         (router(state), pool, run_rx)
@@ -1750,6 +1869,7 @@ to = ""
             run_tx,
             interval: Duration::from_secs(7 * 86_400),
             config_path: path.clone(),
+            timezone: String::new(),
             metadata: None,
         };
         (router(state), path)
@@ -1762,7 +1882,8 @@ to = ""
         hc_token=&hc_min_request_interval_ms=1100&\
         hc_max_retries=3&hc_language=en&audnexus_enabled=1&audnexus_region=us&\
         check_interval_days=14&check_db_path=test.db&check_run_timeout_mins=45&\
-        dashboard_enabled=1&dashboard_bind=127.0.0.1%3A8091&ntfy_server=&ntfy_topic=&\
+        dashboard_enabled=1&dashboard_bind=127.0.0.1%3A8091&dashboard_timezone=&\
+        ntfy_server=&ntfy_topic=&\
         ntfy_token=&email_smtp_host=&email_smtp_port=587&email_username=&\
         email_password=&email_from=&email_to=";
 
@@ -1864,6 +1985,7 @@ to = ""
 
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Checking every week"), "{body}");
+        assert!(body.contains("Next scheduled check:"), "{body}");
         assert!(
             body.contains(r#"<a href="/series"><div class="figure">2</div>"#),
             "{body}"
@@ -1880,7 +2002,34 @@ to = ""
             body.contains(r#"<a href="/unmatched"><div class="figure">1</div>"#),
             "{body}"
         );
+        assert!(
+            body.contains("confirm('Run a partial check now?')"),
+            "{body}"
+        );
         assert!(body.contains("status-ok"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_splits_unmatched_and_overridden_counts() {
+        let (app, pool, _rx) = seeded_app().await;
+        let manual = upsert_series(&pool, "abs-3", "Cradle", false)
+            .await
+            .expect("seed series");
+        set_series_match(
+            &pool,
+            manual.id,
+            Some("777"),
+            None,
+            None,
+            MatchStatus::Overridden,
+        )
+        .await
+        .expect("mark overridden");
+
+        let (status, body) = get_page(&app, "/status").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("1 unmatched, 1 overridden"), "{body}");
     }
 
     #[tokio::test]
@@ -2219,6 +2368,7 @@ to = ""
         let (status, body) = get_page(&app, "/upcoming").await;
 
         assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(r#"href="/series/1""#), "{body}");
         assert!(
             body.contains(r#"href="https://hardcover.app/series/the-wandering-inn""#),
             "{body}"
@@ -2485,11 +2635,16 @@ to = ""
         assert!(body.contains("Book Two"), "{body}");
         assert!(body.contains("The Wandering Inn"), "{body}");
         assert!(body.contains(r#"value="2""#), "{body}");
-        assert!(body.contains(r#"class="muted nowrap" data-label="When""#), "{body}");
+        assert!(
+            body.contains(r#"class="muted nowrap" data-label="When""#),
+            "{body}"
+        );
         assert!(body.contains(r#"class="inline nowrap""#), "{body}");
         assert!(body.contains(r#"action="/watch/remove""#), "{body}");
         assert!(body.contains(r#"aria-label="Remove""#), "{body}");
-        assert!(!body.contains(">Remove</button>"), "{body}");
+        assert!(body.contains("class=\"quiet danger\""), "{body}");
+        assert!(body.contains("Remove</button>"), "{body}");
+        assert!(body.contains("Remind me"), "{body}");
     }
 
     #[tokio::test]
@@ -2768,12 +2923,48 @@ to = ""
     }
 
     #[test]
-    fn link_builders_format_and_encode() {
+    fn fmt_when_uses_relative_near_term_and_absolute_far_out() {
+        let today = NaiveDate::from_ymd_opt(2026, 7, 21).unwrap();
         assert_eq!(
-            series_url(Some("the-expanse")),
+            fmt_when(today, Some(NaiveDate::from_ymd_opt(2026, 7, 24).unwrap())),
+            "in 3 days"
+        );
+        assert_eq!(
+            fmt_when(today, Some(NaiveDate::from_ymd_opt(2026, 7, 19).unwrap())),
+            "2 days ago"
+        );
+        assert_eq!(
+            fmt_when(today, Some(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap())),
+            "2026-12-01"
+        );
+        assert_eq!(
+            fmt_when(today, Some(NaiveDate::from_ymd_opt(13, 1, 1).unwrap())),
+            ""
+        );
+        assert_eq!(fmt_when(today, None), "");
+    }
+
+    #[test]
+    fn fmt_release_date_treats_bogus_years_as_unknown() {
+        assert_eq!(
+            fmt_release_date(Some(NaiveDate::from_ymd_opt(2011, 6, 15).unwrap())),
+            "2011-06-15"
+        );
+        assert_eq!(
+            fmt_release_date(Some(NaiveDate::from_ymd_opt(13, 1, 1).unwrap())),
+            "unknown"
+        );
+        assert_eq!(fmt_release_date(None), "unknown");
+    }
+
+    #[test]
+    fn link_builders_format_and_encode() {
+        assert_eq!(local_series_url(42), "/series/42");
+        assert_eq!(
+            hardcover_series_url(Some("the-expanse")),
             "https://hardcover.app/series/the-expanse"
         );
-        assert_eq!(series_url(None), "");
+        assert_eq!(hardcover_series_url(None), "");
         assert_eq!(book_url(Some("B0ABC")), "https://www.audible.com/pd/B0ABC");
         assert_eq!(book_url(None), "");
 
@@ -2864,6 +3055,7 @@ to = ""
             run_tx,
             interval: Duration::from_secs(7 * 86_400),
             config_path: write_settings_config(),
+            timezone: String::new(),
             metadata: Some(std::sync::Arc::new(SlugStub)),
         };
         (router(state), pool)
@@ -3115,6 +3307,83 @@ to = ""
         assert!(body.contains(r#"value="/series/1""#), "{body}");
         // Change-match form prefilled with the current Hardcover id.
         assert!(body.contains(r#"value="hc-1""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn upcoming_page_sorts_bogus_dates_last() {
+        let (app, pool, _rx) = seeded_app().await;
+        upsert_known_release(
+            &pool,
+            1,
+            "hc-bogus",
+            "Bogus Dated Book",
+            Some(9.0),
+            Some(NaiveDate::from_ymd_opt(13, 1, 1).unwrap()),
+            ReleaseStatus::Upcoming,
+            None,
+        )
+        .await
+        .expect("seed bogus");
+
+        let (_, body) = get_page(&app, "/upcoming").await;
+        let two = body.find("Book Two").expect("book two");
+        let bogus = body.find("Bogus Dated Book").expect("bogus");
+        assert!(two < bogus, "plausible dates before unknown: {body}");
+        assert!(body.contains(">unknown</td>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn series_detail_sorts_upcoming_by_release_date_not_position() {
+        let (app, pool, _rx) = seeded_app().await;
+        let today = Utc::now().date_naive();
+        // Higher series position but sooner date should appear first.
+        upsert_known_release(
+            &pool,
+            1,
+            "hc-b9",
+            "Book Nine Soon",
+            Some(9.0),
+            Some(today + ChronoDuration::days(1)),
+            ReleaseStatus::Upcoming,
+            None,
+        )
+        .await
+        .expect("seed sooner upcoming");
+        upsert_known_release(
+            &pool,
+            1,
+            "hc-b3",
+            "Book Three Later",
+            Some(3.0),
+            Some(today + ChronoDuration::days(10)),
+            ReleaseStatus::Upcoming,
+            None,
+        )
+        .await
+        .expect("seed later upcoming");
+
+        let (_, body) = get_page(&app, "/series/1").await;
+        let nine = body.find("Book Nine Soon").expect("nine present");
+        let three = body.find("Book Three Later").expect("three present");
+        let two = body.find("Book Two").expect("two present");
+        assert!(nine < two && two < three, "soonest date first: {body}");
+    }
+
+    #[tokio::test]
+    async fn watchlist_moves_sent_reminders_to_history() {
+        let (app, pool, _rx) = seeded_app().await;
+        let id = release_id(&pool, "hc-b2").await;
+        queries::add_watch(&pool, id, -1).await.expect("seed watch");
+        queries::stamp_watch_reminded(&pool, id)
+            .await
+            .expect("stamp reminded");
+
+        let (status, body) = get_page(&app, "/watchlist").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<h2>History</h2>"), "{body}");
+        assert!(body.contains("status-ok"), "{body}");
+        assert!(body.contains(r#"href="/series/1""#), "{body}");
     }
 
     #[tokio::test]

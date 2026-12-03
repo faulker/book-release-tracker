@@ -195,6 +195,7 @@ async fn run_daemon(
         run_tx: run_tx.clone(),
         interval: every,
         config_path,
+        timezone: config.dashboard.timezone.clone(),
         metadata: Some(hardcover),
     };
     let mut server_shutdown = shutdown_rx.clone();
