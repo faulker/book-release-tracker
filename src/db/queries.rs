@@ -1421,6 +1421,59 @@ pub async fn watched_author_keys(
     Ok(rows.into_iter().map(|(key,)| key).collect())
 }
 
+/// Recomputes `author_watches.author_key` with [`crate::authors::normalize_author_key`]
+/// after migrations. Migration 0008 only copies the raw display name into the
+/// new table; this merge step is what makes "J.K. Rowling" and "JK Rowling"
+/// share one row. Duplicate keys keep [`crate::authors::prefer_display_name`]
+/// and the earliest `created_at`.
+pub async fn rewrite_author_watch_keys(pool: &SqlitePool) -> Result<(), QueryError> {
+    let rows: Vec<(String, String, chrono::DateTime<Utc>)> =
+        sqlx::query_as("SELECT author_key, display_name, created_at FROM author_watches")
+            .fetch_all(pool)
+            .await?;
+
+    let mut merged: std::collections::HashMap<String, (String, chrono::DateTime<Utc>)> =
+        std::collections::HashMap::new();
+    for (_provisional_key, display_name, created_at) in rows {
+        let key = crate::authors::normalize_author_key(&display_name);
+        if key.is_empty() {
+            continue;
+        }
+        match merged.get_mut(&key) {
+            Some((display, created)) => {
+                *display = crate::authors::prefer_display_name(display, &display_name);
+                if created_at < *created {
+                    *created = created_at;
+                }
+            }
+            None => {
+                merged.insert(key, (display_name, created_at));
+            }
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM author_watches")
+        .execute(&mut *tx)
+        .await?;
+    for (key, (display_name, created_at)) in &merged {
+        sqlx::query(
+            r#"
+            INSERT INTO author_watches (author_key, display_name, created_at)
+            VALUES (?, ?, ?)
+            "#,
+        )
+        .bind(key)
+        .bind(display_name)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    Ok(())
+}
+
 /// Marks an author as watched under their normalized identity. A second watch
 /// for a punctuation/spacing variant keeps the original row but may widen
 /// `display_name` to the longer spelling. A blank name is ignored.
