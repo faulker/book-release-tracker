@@ -109,11 +109,15 @@ pub async fn index(
         _ => String::new(),
     };
 
-    let next_check_label = next_check_label(&runs, state.interval, &state.timezone);
+    let (interval, timezone) = {
+        let live = state.live.read().await;
+        (live.interval, live.timezone.clone())
+    };
+    let next_check_label = next_check_label(&runs, interval, &timezone);
 
     Ok(IndexTemplate {
         flash,
-        interval_label: fmt_interval_days(state.interval.as_secs() / 86_400),
+        interval_label: fmt_interval_days(interval.as_secs() / 86_400),
         next_check_label,
         series_count,
         upcoming_count,
@@ -125,11 +129,11 @@ pub async fn index(
             .iter()
             .map(|run| RunRow {
                 status: run_status_label(run.status),
-                started_at: fmt_time(&run.started_at, &state.timezone),
+                started_at: fmt_time(&run.started_at, &timezone),
                 finished_at: run
                     .finished_at
                     .as_ref()
-                    .map(|time| fmt_time(time, &state.timezone))
+                    .map(|time| fmt_time(time, &timezone))
                     .unwrap_or_default(),
                 series_checked: run.series_checked,
                 events_found: run.events_found,
@@ -529,7 +533,7 @@ pub struct WatchForm {
 /// lands on the watchlist.
 fn watch_back(back: &str) -> &str {
     match back {
-        "/upcoming" | "/watchlist" => back,
+        "/upcoming" | "/new" | "/watchlist" => back,
         _ if is_series_detail_path(back) => back,
         _ => "/watchlist",
     }
@@ -596,6 +600,30 @@ pub async fn remove_watch(
 ) -> Result<Response, WebError> {
     queries::remove_watch(&state.pool, form.release_id).await?;
     Ok(Redirect::to(watch_back(&form.back)).into_response())
+}
+
+/// Form body for `POST /new/dismiss`.
+#[derive(Debug, Deserialize)]
+pub struct DismissForm {
+    pub release_id: i64,
+    #[serde(default)]
+    pub back: String,
+}
+
+/// `POST /new/dismiss`: stamps `dismissed_at` so the release stays off `/new`
+/// across later syncs. Upserts leave that stamp alone.
+pub async fn dismiss_new_release(
+    State(state): State<AppState>,
+    Form(form): Form<DismissForm>,
+) -> Result<Response, WebError> {
+    if queries::get_known_release(&state.pool, form.release_id)
+        .await?
+        .is_none()
+    {
+        return Ok(error_redirect("/new", "That release no longer exists."));
+    }
+    queries::dismiss_release(&state.pool, form.release_id).await?;
+    Ok(Redirect::to("/new").into_response())
 }
 
 /// Authors page: every author Audiobookshelf stored on an owned book.
@@ -936,6 +964,17 @@ pub struct SeriesDetailTemplate {
     authors: Vec<AuthorLink>,
     released: Vec<BookRow>,
     upcoming: Vec<BookRow>,
+    flash: String,
+    /// Pre-built Hardcover search link for this series.
+    search_href: String,
+    /// Other active series offered as merge targets (id + name).
+    merge_targets: Vec<MergeTargetRow>,
+}
+
+/// One other series the detail page can merge into this keeper.
+struct MergeTargetRow {
+    id: i64,
+    name: String,
 }
 
 /// One primary book on the series detail page, optionally with collapsed
@@ -961,11 +1000,18 @@ struct VariantRow {
     reason: String,
 }
 
+/// Optional `?flash=` on series detail (e.g. after a merge).
+#[derive(Debug, Deserialize)]
+pub struct SeriesDetailQuery {
+    flash: Option<String>,
+}
+
 /// `GET /series/{id}`: one series' released and upcoming books. 404 for an
 /// unknown id.
 pub async fn series_detail(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    Query(query): Query<SeriesDetailQuery>,
 ) -> Result<Response, WebError> {
     let Some(series) = queries::get_series(&state.pool, id).await? else {
         return Ok((StatusCode::NOT_FOUND, "no such series").into_response());
@@ -977,6 +1023,22 @@ pub async fn series_detail(
     let hardcover_id = match &series.hardcover_series_id {
         Some(id) => id.clone(),
         None => override_id(&state.pool, &series.abs_name).await?,
+    };
+    let merge_targets: Vec<MergeTargetRow> = queries::list_series(&state.pool)
+        .await?
+        .into_iter()
+        .filter(|s| s.id != id && s.archived_at.is_none())
+        .map(|s| MergeTargetRow {
+            id: s.id,
+            name: s.abs_name,
+        })
+        .collect();
+    let flash = match query.flash.as_deref() {
+        Some("merged") => {
+            "Series merged. Owned books, releases, and watches were moved onto this keeper."
+                .to_string()
+        }
+        _ => String::new(),
     };
 
     let today = Utc::now().date_naive();
@@ -1053,9 +1115,12 @@ pub async fn series_detail(
         hardcover_url: hardcover_series_url(series.hardcover_slug.as_deref()),
         hardcover_id,
         authors: series_author_links(&author_map, id, &watched_authors),
+        search_href: hardcover_search_href(&series.abs_name, &format!("/series/{id}")),
         abs_name: series.abs_name,
         released: group_rows(released_books),
         upcoming: group_rows(upcoming_books),
+        flash,
+        merge_targets,
     }
     .into_response())
 }
@@ -1136,6 +1201,8 @@ struct UnmatchedRow {
     status: &'static str,
     /// Override id already entered for this series; prefills the form.
     hardcover_id: String,
+    /// Pre-built `/hardcover/search?...` link with encoded ABS name.
+    search_href: String,
 }
 
 /// `GET /unmatched`: series the matcher could not resolve, plus series
@@ -1162,16 +1229,28 @@ pub async fn unmatched(
             Some(id) => id,
             None => override_id(&state.pool, &series.abs_name).await?,
         };
+        let search_href = hardcover_search_href(&series.abs_name, "/unmatched");
         rows.push(UnmatchedRow {
             id: series.id,
             authors: series_author_links(&author_map, series.id, &watched_authors),
             status: match_status_label(series.match_status),
             abs_name: series.abs_name,
             hardcover_id,
+            search_href,
         });
     }
     let pager = Pager::build("/unmatched", &req, total, &[]);
     Ok(UnmatchedTemplate { rows, pager })
+}
+
+/// Builds `/hardcover/search?abs_name=...&back=...` with query encoding.
+fn hardcover_search_href(abs_name: &str, back: &str) -> String {
+    reqwest::Url::parse_with_params(
+        "http://localhost/hardcover/search",
+        [("abs_name", abs_name), ("back", back)],
+    )
+    .map(|url| format!("/hardcover/search?{}", url.query().unwrap_or_default()))
+    .unwrap_or_else(|_| "/hardcover/search".to_string())
 }
 
 /// Form body for `POST /overrides`. `ignore` is a checkbox, so it's absent
@@ -1334,6 +1413,214 @@ pub async fn save_override(
     Ok(Redirect::to(back).into_response())
 }
 
+/// Hardcover search results for picking a series match.
+#[derive(Template, WebTemplate)]
+#[template(path = "hardcover_search.html")]
+pub struct HardcoverSearchTemplate {
+    abs_name: String,
+    query: String,
+    back: String,
+    /// Empty when metadata search is unavailable.
+    search_disabled: bool,
+    error: String,
+    hits: Vec<SearchHitRow>,
+}
+
+/// One Hardcover `find_series` candidate for the search results page.
+struct SearchHitRow {
+    source_id: String,
+    name: String,
+    slug_url: String,
+    readers: String,
+    completed: bool,
+}
+
+/// Query string for `GET /hardcover/search`.
+#[derive(Debug, Deserialize)]
+pub struct HardcoverSearchQuery {
+    /// ABS series name the override will key on.
+    pub abs_name: String,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub back: Option<String>,
+}
+
+/// `GET /hardcover/search`: runs Hardcover `find_series` for `q` (defaulting
+/// to the ABS series name) and lists Apply buttons that POST to `/overrides`.
+pub async fn hardcover_search(
+    State(state): State<AppState>,
+    Query(query): Query<HardcoverSearchQuery>,
+) -> Result<Response, WebError> {
+    let abs_name = query.abs_name.trim().to_string();
+    if abs_name.is_empty() {
+        return Ok((StatusCode::BAD_REQUEST, "abs_name is required").into_response());
+    }
+    let back = match query.back.as_deref() {
+        Some(path) if is_series_detail_path(path) => path.to_string(),
+        Some("/unmatched") | None => "/unmatched".to_string(),
+        Some(other) if other.starts_with('/') => other.to_string(),
+        _ => "/unmatched".to_string(),
+    };
+    let q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(abs_name.as_str())
+        .to_string();
+
+    let Some(metadata) = state.metadata.as_ref() else {
+        return Ok(HardcoverSearchTemplate {
+            abs_name,
+            query: q,
+            back,
+            search_disabled: true,
+            error: String::new(),
+            hits: Vec::new(),
+        }
+        .into_response());
+    };
+
+    match metadata.find_series(&q).await {
+        Ok(candidates) => Ok(HardcoverSearchTemplate {
+            abs_name,
+            query: q,
+            back,
+            search_disabled: false,
+            error: String::new(),
+            hits: candidates
+                .into_iter()
+                .map(|c| SearchHitRow {
+                    source_id: c.source_id,
+                    name: c.name,
+                    slug_url: hardcover_series_url(c.slug.as_deref()),
+                    readers: if c.readers_count == 0 {
+                        String::new()
+                    } else {
+                        format!("{}", c.readers_count)
+                    },
+                    completed: c.is_completed,
+                })
+                .collect(),
+        }
+        .into_response()),
+        Err(e) => {
+            tracing::error!(error = %e, query = %q, "Hardcover series search failed");
+            Ok(HardcoverSearchTemplate {
+                abs_name,
+                query: q,
+                back,
+                search_disabled: false,
+                error: format!("Hardcover search failed: {e}"),
+                hits: Vec::new(),
+            }
+            .into_response())
+        }
+    }
+}
+
+/// Merge confirmation page: pick which series to keep, then confirm.
+#[derive(Template, WebTemplate)]
+#[template(path = "merge_series.html")]
+pub struct MergeSeriesTemplate {
+    keeper_id: i64,
+    keeper_name: String,
+    discard_id: i64,
+    discard_name: String,
+    flash: String,
+    error: String,
+}
+
+/// Query string for `GET /series/merge`.
+#[derive(Debug, Deserialize)]
+pub struct MergeSeriesQuery {
+    pub keeper: i64,
+    pub other: i64,
+}
+
+/// Form body for `POST /series/merge`.
+#[derive(Debug, Deserialize)]
+pub struct MergeSeriesForm {
+    pub keeper_id: i64,
+    pub discard_id: i64,
+    /// Must be present ("1") or the merge is rejected.
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+/// `GET /series/merge`: shows both series and asks for an explicit confirm.
+pub async fn merge_series_form(
+    State(state): State<AppState>,
+    Query(query): Query<MergeSeriesQuery>,
+) -> Result<Response, WebError> {
+    if query.keeper == query.other {
+        return Ok(error_redirect(
+            &format!("/series/{}", query.keeper),
+            "Pick two different series to merge.",
+        ));
+    }
+    let Some(keeper) = queries::get_series(&state.pool, query.keeper).await? else {
+        return Ok((StatusCode::NOT_FOUND, "keeper series not found").into_response());
+    };
+    let Some(discard) = queries::get_series(&state.pool, query.other).await? else {
+        return Ok((StatusCode::NOT_FOUND, "other series not found").into_response());
+    };
+    Ok(MergeSeriesTemplate {
+        keeper_id: keeper.id,
+        keeper_name: keeper.abs_name,
+        discard_id: discard.id,
+        discard_name: discard.abs_name,
+        flash: String::new(),
+        error: String::new(),
+    }
+    .into_response())
+}
+
+/// `POST /series/merge`: merges `discard_id` into `keeper_id` after confirm.
+pub async fn merge_series(
+    State(state): State<AppState>,
+    Form(form): Form<MergeSeriesForm>,
+) -> Result<Response, WebError> {
+    let back = format!(
+        "/series/merge?keeper={}&other={}",
+        form.keeper_id, form.discard_id
+    );
+    if form.confirm.as_deref() != Some("1") {
+        return Ok(error_redirect(
+            &back,
+            "Tick the confirmation box before merging.",
+        ));
+    }
+    if form.keeper_id == form.discard_id {
+        return Ok(error_redirect(
+            &format!("/series/{}", form.keeper_id),
+            "Cannot merge a series into itself.",
+        ));
+    }
+    match queries::merge_series(&state.pool, form.keeper_id, form.discard_id).await {
+        Ok(result) => {
+            tracing::info!(
+                keeper = result.keeper_id,
+                discarded = result.discarded_id,
+                moved_owned = result.moved_owned,
+                moved_releases = result.moved_releases,
+                merged_releases = result.merged_releases,
+                "merged series"
+            );
+            Ok(Redirect::to(&format!("/series/{}?flash=merged", result.keeper_id)).into_response())
+        }
+        Err(QueryError::Sqlx(sqlx::Error::RowNotFound)) => Ok(error_redirect(
+            &back,
+            "One of those series no longer exists.",
+        )),
+        Err(e) => {
+            tracing::error!(error = %e, "series merge failed");
+            Ok(error_redirect(&back, &format!("Merge failed: {e}")))
+        }
+    }
+}
+
 /// Form body for `POST /check`. `mode` defaults to a partial scan; the full
 /// scan button posts `mode=full`.
 #[derive(Debug, Deserialize)]
@@ -1398,8 +1685,20 @@ pub struct SettingsTemplate {
     email_to: String,
 }
 
-/// Flash token appended to `/settings` after a successful save.
+/// Flash token appended to `/settings` after a successful save (and live apply).
 const FLASH_SETTINGS_SAVED: &str = "saved";
+/// Flash token after reloading live fields from the on-disk config without saving.
+const FLASH_SETTINGS_RELOADED: &str = "reloaded";
+
+/// Applies the hot-reloadable subset of `config` to the running daemon
+/// (interval, timezone, library ids, run timeout, Hardcover language).
+async fn apply_live_settings(state: &AppState, config: &config::Config) {
+    let live = super::live::LiveSettings::from_config(config);
+    if let Some(hc) = state.hardcover.as_ref() {
+        hc.set_language(live.hardcover_language.clone());
+    }
+    *state.live.write().await = live;
+}
 
 /// One entry in the check-frequency dropdown.
 struct IntervalOption {
@@ -1539,7 +1838,12 @@ pub async fn settings(
     let config = config::load_file(&state.config_path)?;
     let flash = match query.flash.as_deref() {
         Some(FLASH_SETTINGS_SAVED) => {
-            "Settings saved. Restart the daemon to apply them.".to_string()
+            "Settings saved. Interval, timezone, library ids, run timeout, and Hardcover language are live now. Bind address, dashboard enabled, API tokens/keys, Audnexus, notification channels, and database path still need a daemon restart."
+                .to_string()
+        }
+        Some(FLASH_SETTINGS_RELOADED) => {
+            "Live settings reloaded from the config file (interval, timezone, library ids, run timeout, Hardcover language). Fields that need a restart were not changed in the running process."
+                .to_string()
         }
         _ => String::new(),
     };
@@ -1661,11 +1965,11 @@ fn apply_settings_form(config: &mut config::Config, form: &SettingsForm) {
 
 /// `POST /settings`: overlays the form onto the current config file (blank
 /// secrets keep their stored values), validates the effective result (env
-/// overrides still count), and rewrites `config.toml` atomically. On
-/// validation failure the settings page is re-rendered in place with an
-/// error banner and the offending fields highlighted, preserving the user's
-/// edits rather than sending them to a bare error page. Changes apply on the
-/// next daemon start.
+/// overrides still count), and rewrites `config.toml` atomically. Live fields
+/// (interval, timezone, library ids, run timeout, Hardcover language) are
+/// applied to the running process immediately; bind/credentials/notifications
+/// still need a daemon restart. On validation failure the settings page is
+/// re-rendered in place with an error banner.
 pub async fn save_settings(
     State(state): State<AppState>,
     Form(form): Form<SettingsForm>,
@@ -1688,7 +1992,30 @@ pub async fn save_settings(
     }
 
     config::save(&config, &state.config_path)?;
+    apply_live_settings(&state, &config).await;
     Ok(Redirect::to(&format!("/settings?flash={FLASH_SETTINGS_SAVED}")).into_response())
+}
+
+/// `POST /settings/reload`: re-reads `config.toml` and applies live fields to
+/// the running process without writing the form. Useful after editing the
+/// file by hand. Does not rebuild ABS/Hardcover clients or notifiers.
+pub async fn reload_settings(State(state): State<AppState>) -> Result<Response, WebError> {
+    let config = config::load_file(&state.config_path)?;
+    if let Err(crate::config::ConfigError::Validation(problems)) =
+        config::validate_effective(&config)
+    {
+        let error_fields = error_field_ids(&problems);
+        let view = settings_view(
+            &config,
+            &state.config_path.display().to_string(),
+            String::new(),
+            problems,
+            error_fields,
+        );
+        return Ok((StatusCode::BAD_REQUEST, view).into_response());
+    }
+    apply_live_settings(&state, &config).await;
+    Ok(Redirect::to(&format!("/settings?flash={FLASH_SETTINGS_RELOADED}")).into_response())
 }
 
 /// `POST /settings/test-email`: overlays the submitted form (so the user can
@@ -1940,15 +2267,45 @@ mod tests {
         finalize_check_run, get_series_override, insert_check_run, set_series_match,
         upsert_known_release, upsert_owned_book, upsert_series,
     };
+    use crate::web::live::{LiveSettings, LiveSettingsHandle};
     use crate::web::{AppState, router};
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, header};
     use chrono::Duration as ChronoDuration;
     use sqlx::SqlitePool;
+    use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::mpsc;
+    use tokio::sync::{RwLock, mpsc};
     use tower::ServiceExt;
+
+    /// Shared live-settings handle for handler tests.
+    fn test_live() -> LiveSettingsHandle {
+        Arc::new(RwLock::new(LiveSettings {
+            interval: Duration::from_secs(7 * 86_400),
+            timezone: String::new(),
+            library_ids: Vec::new(),
+            run_timeout: None,
+            hardcover_language: Some("en".to_string()),
+        }))
+    }
+
+    /// Builds AppState with the Phase 4 live/hardcover fields filled in.
+    fn test_state(
+        pool: SqlitePool,
+        run_tx: mpsc::Sender<ScanMode>,
+        config_path: std::path::PathBuf,
+        metadata: Option<std::sync::Arc<dyn crate::metadata::MetadataSource>>,
+    ) -> AppState {
+        AppState {
+            pool,
+            run_tx,
+            config_path,
+            live: test_live(),
+            metadata,
+            hardcover: None,
+        }
+    }
 
     /// In-memory app with a seeded DB: one matched series (with an owned,
     /// authored book) with one upcoming (today + 3) and one released
@@ -2023,14 +2380,7 @@ mod tests {
             .expect("finalize run");
 
         let (run_tx, run_rx) = mpsc::channel(1);
-        let state = AppState {
-            pool: pool.clone(),
-            run_tx,
-            interval: Duration::from_secs(7 * 86_400),
-            config_path: write_settings_config(),
-            timezone: String::new(),
-            metadata: None,
-        };
+        let state = test_state(pool.clone(), run_tx, write_settings_config(), None);
         (router(state), pool, run_rx)
     }
 
@@ -2089,20 +2439,22 @@ to = ""
     }
 
     /// App plus the config path its settings page edits (DB is empty; settings
-    /// tests don't touch it).
-    async fn settings_app() -> (Router, std::path::PathBuf) {
+    /// tests don't touch it). Also returns the live-settings handle so reload
+    /// tests can assert the running process picked up file changes.
+    async fn settings_app() -> (Router, std::path::PathBuf, LiveSettingsHandle) {
         let pool = crate::db::init(":memory:").await.expect("init db");
         let (run_tx, _run_rx) = mpsc::channel(1);
         let path = write_settings_config();
+        let live = test_live();
         let state = AppState {
             pool,
             run_tx,
-            interval: Duration::from_secs(7 * 86_400),
             config_path: path.clone(),
-            timezone: String::new(),
+            live: live.clone(),
             metadata: None,
+            hardcover: None,
         };
-        (router(state), path)
+        (router(state), path, live)
     }
 
     /// A valid urlencoded settings form matching [`TEST_CONFIG`], with the
@@ -2294,6 +2646,8 @@ to = ""
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Book One"), "{body}");
         assert!(body.contains("2 days ago"), "{body}");
+        assert!(body.contains("watch-open"), "{body}");
+        assert!(body.contains(r#"action="/new/dismiss""#), "{body}");
     }
 
     #[tokio::test]
@@ -2305,6 +2659,8 @@ to = ""
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Mother of Learning"), "{body}");
         assert!(body.contains(r#"action="/overrides""#), "{body}");
+        assert!(body.contains("Search Hardcover"), "{body}");
+        assert!(body.contains("/hardcover/search?"), "{body}");
         // The matched series must not appear in the review queue.
         assert!(!body.contains("The Wandering Inn"), "{body}");
     }
@@ -3014,7 +3370,7 @@ to = ""
 
     #[tokio::test]
     async fn settings_page_shows_values_and_masks_secrets() {
-        let (app, _path) = settings_app().await;
+        let (app, _path, _live) = settings_app().await;
 
         let (status, body) = get_page(&app, "/settings").await;
 
@@ -3035,11 +3391,13 @@ to = ""
             body.contains(r#"formaction="/settings/test-ntfy""#),
             "{body}"
         );
+        assert!(body.contains(r#"formaction="/settings/reload""#), "{body}");
+        assert!(body.contains("Some settings apply live"), "{body}");
     }
 
     #[tokio::test]
     async fn settings_post_rewrites_file_and_keeps_blank_secrets() {
-        let (app, path) = settings_app().await;
+        let (app, path, _live) = settings_app().await;
 
         let response = post_form(&app, "/settings", SETTINGS_FORM).await;
 
@@ -3064,7 +3422,7 @@ to = ""
 
     #[tokio::test]
     async fn settings_post_updates_secret_when_provided() {
-        let (app, path) = settings_app().await;
+        let (app, path, _live) = settings_app().await;
 
         let body = SETTINGS_FORM.replace("abs_api_key=&", "abs_api_key=new-key&");
         let response = post_form(&app, "/settings", &body).await;
@@ -3076,7 +3434,7 @@ to = ""
 
     #[tokio::test]
     async fn settings_post_rejects_invalid_config_and_leaves_file_alone() {
-        let (app, path) = settings_app().await;
+        let (app, path, _live) = settings_app().await;
 
         let body = SETTINGS_FORM.replace(
             "abs_base_url=https%3A%2F%2Fabs.example.com&",
@@ -3104,7 +3462,7 @@ to = ""
 
     #[tokio::test]
     async fn test_email_reports_failure_without_saving() {
-        let (app, path) = settings_app().await;
+        let (app, path, _live) = settings_app().await;
 
         // Blank from/to (email disabled in TEST_CONFIG) makes the send fail;
         // the handler re-renders the page with an error banner, not a 500.
@@ -3124,7 +3482,7 @@ to = ""
 
     #[tokio::test]
     async fn test_ntfy_reports_missing_topic_without_saving() {
-        let (app, path) = settings_app().await;
+        let (app, path, _live) = settings_app().await;
         let body = SETTINGS_FORM.replace("ntfy_server=&", "ntfy_server=https%3A%2F%2Fntfy.sh&");
 
         let response = post_form(&app, "/settings/test-ntfy", &body).await;
@@ -3156,7 +3514,7 @@ to = ""
             .mount(&server)
             .await;
 
-        let (app, path) = settings_app().await;
+        let (app, path, _live) = settings_app().await;
         let body = SETTINGS_FORM
             .replace(
                 "ntfy_server=&",
@@ -3287,9 +3645,19 @@ to = ""
     impl crate::metadata::MetadataSource for SlugStub {
         async fn find_series(
             &self,
-            _name: &str,
+            name: &str,
         ) -> Result<Vec<crate::metadata::SeriesCandidate>, crate::metadata::MetadataError> {
-            Ok(Vec::new())
+            if name.to_ascii_lowercase().contains("expanse") {
+                Ok(vec![crate::metadata::SeriesCandidate {
+                    source_id: "101".to_string(),
+                    name: "The Expanse".to_string(),
+                    slug: Some("the-expanse".to_string()),
+                    is_completed: false,
+                    readers_count: 42,
+                }])
+            } else {
+                Ok(Vec::new())
+            }
         }
 
         async fn series_books(
@@ -3336,14 +3704,12 @@ to = ""
     async fn seeded_app_with_metadata() -> (Router, SqlitePool) {
         let (_app, pool, _rx) = seeded_app().await;
         let (run_tx, _run_rx) = mpsc::channel(1);
-        let state = AppState {
-            pool: pool.clone(),
+        let state = test_state(
+            pool.clone(),
             run_tx,
-            interval: Duration::from_secs(7 * 86_400),
-            config_path: write_settings_config(),
-            timezone: String::new(),
-            metadata: Some(std::sync::Arc::new(SlugStub)),
-        };
+            write_settings_config(),
+            Some(std::sync::Arc::new(SlugStub)),
+        );
         (router(state), pool)
     }
 
@@ -3724,5 +4090,127 @@ to = ""
         assert!(!is_series_detail_path("/series/"));
         assert!(!is_series_detail_path("/series/x"));
         assert!(!is_series_detail_path("//evil.com"));
+    }
+
+    #[tokio::test]
+    async fn dismiss_new_release_hides_it_from_new_page() {
+        let (app, pool, _rx) = seeded_app().await;
+        let (_, before) = get_page(&app, "/new").await;
+        assert!(before.contains("Book One"), "{before}");
+
+        let response = post_form(&app, "/new/dismiss", "release_id=2&back=%2Fnew").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/new");
+
+        let release = queries::get_known_release(&pool, 2)
+            .await
+            .expect("load")
+            .expect("release 2");
+        assert!(release.dismissed_at.is_some());
+
+        let (_, after) = get_page(&app, "/new").await;
+        assert!(!after.contains("Book One"), "{after}");
+    }
+
+    #[tokio::test]
+    async fn watch_from_new_redirects_back() {
+        let (app, _pool, _rx) = seeded_app().await;
+        let response = post_form(
+            &app,
+            "/watch",
+            "release_id=2&remind_days=30&remind_when=after&back=%2Fnew",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/new");
+    }
+
+    #[tokio::test]
+    async fn hardcover_search_lists_candidates_and_apply_posts_override() {
+        let (app, pool) = seeded_app_with_metadata().await;
+        let (status, body) = get_page(
+            &app,
+            "/hardcover/search?abs_name=Mother%20of%20Learning&q=Expanse&back=%2Funmatched",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("The Expanse"), "{body}");
+        assert!(body.contains(r#"value="101""#), "{body}");
+        assert!(body.contains(r#"action="/overrides""#), "{body}");
+
+        let response = post_form(
+            &app,
+            "/overrides",
+            "abs_name=Mother+of+Learning&hardcover_series_id=101&back=%2Funmatched",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let ov = get_series_override(&pool, &normalize_series_name("Mother of Learning"))
+            .await
+            .expect("override")
+            .expect("present");
+        assert_eq!(ov.hardcover_series_id.as_deref(), Some("101"));
+    }
+
+    #[tokio::test]
+    async fn merge_requires_confirm_then_keeps_keeper() {
+        let (app, pool, _rx) = seeded_app().await;
+        let (status, body) = get_page(&app, "/series/merge?keeper=1&other=2").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("The Wandering Inn"), "{body}");
+        assert!(body.contains("Mother of Learning"), "{body}");
+        assert!(body.contains(r#"name="confirm""#), "{body}");
+
+        let rejected = post_form(&app, "/series/merge", "keeper_id=1&discard_id=2").await;
+        assert_error_redirect(&rejected, "/series/merge?keeper=1&other=2");
+
+        let applied = post_form(&app, "/series/merge", "keeper_id=1&discard_id=2&confirm=1").await;
+        assert_eq!(applied.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            applied.headers().get(header::LOCATION).unwrap(),
+            "/series/1?flash=merged"
+        );
+        assert!(
+            queries::get_series(&pool, 2)
+                .await
+                .expect("query")
+                .is_none()
+        );
+        assert!(
+            queries::get_series(&pool, 1)
+                .await
+                .expect("query")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_reload_applies_live_interval() {
+        let (app, path, live) = settings_app().await;
+        // Bump interval on disk, then reload without posting the form values.
+        let mut config = crate::config::load_file(&path).expect("load");
+        config.check.interval_days = 3;
+        crate::config::save(&config, &path).expect("save");
+
+        let response = post_form(&app, "/settings/reload", "").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/settings?flash=reloaded"
+        );
+        assert_eq!(live.read().await.interval, Duration::from_secs(3 * 86_400));
+
+        let (_, body) = get_page(&app, "/settings?flash=reloaded").await;
+        assert!(body.contains("Live settings reloaded"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn settings_save_applies_live_and_updates_flash() {
+        let (app, _path, _live) = settings_app().await;
+        let response = post_form(&app, "/settings", SETTINGS_FORM).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let (_, body) = get_page(&app, "/settings?flash=saved").await;
+        assert!(body.contains("are live now"), "{body}");
+        assert!(body.contains("still need a daemon restart"), "{body}");
     }
 }

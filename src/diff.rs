@@ -219,6 +219,7 @@ mod tests {
             released_notified_at: released_notified.then_some(now),
             primary_source_book_id: None,
             collapse_reason: None,
+            dismissed_at: None,
         }
     }
 

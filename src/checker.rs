@@ -944,6 +944,7 @@ mod tests {
             released_notified_at: None,
             primary_source_book_id: None,
             collapse_reason: None,
+            dismissed_at: None,
         };
         let mut rows = HashMap::new();
         rows.insert(EventKey::from_event(&data), row.clone());

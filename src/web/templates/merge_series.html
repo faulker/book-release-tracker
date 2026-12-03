@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+
+{% block title %}Merge series - book-release-tracker{% endblock %}
+
+{% block content %}
+<p class="muted"><a href="/series/{{ keeper_id }}">&larr; Back to {{ keeper_name }}</a></p>
+<h1>Merge series</h1>
+<p class="lede">
+  Keep <strong>{{ keeper_name }}</strong> and fold <strong>{{ discard_name }}</strong> into it.
+  Owned books, known releases, and watches move onto the keeper. Matching Hardcover book ids are merged (earliest notify/dismiss stamps win). The discarded series row and its name-keyed override are removed. This cannot be undone from the dashboard.
+</p>
+
+{% if !error.is_empty() %}
+<div class="form-errors"><strong>{{ error }}</strong></div>
+{% endif %}
+{% if !flash.is_empty() %}
+<p class="flash">{{ flash }}</p>
+{% endif %}
+
+<form method="post" action="/series/merge" class="settings" id="merge-form">
+  <input type="hidden" name="keeper_id" value="{{ keeper_id }}">
+  <input type="hidden" name="discard_id" value="{{ discard_id }}">
+  <fieldset>
+    <legend>Confirm</legend>
+    <p class="fieldset-note">Keeper #{{ keeper_id }} stays. Series #{{ discard_id }} is deleted after its data moves.</p>
+    <label class="check">
+      <input type="checkbox" name="confirm" value="1" required>
+      I understand this merges the series and cannot be undone here.
+    </label>
+  </fieldset>
+  <div class="actions">
+    <button type="submit">Merge into keeper</button>
+    <a class="ghost" href="/series/merge?keeper={{ discard_id }}&amp;other={{ keeper_id }}">Swap keeper</a>
+  </div>
+</form>
+{% endblock %}

@@ -2,6 +2,7 @@
 //! client-side request throttling and retry/backoff on 429/5xx.
 
 use std::collections::HashMap;
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -26,8 +27,10 @@ pub struct HardcoverClient {
     max_retries: u32,
     /// ISO 639-1 code (e.g. "en"). When set, `series_books` drops books whose
     /// editions are all in other languages (translations that Hardcover lists
-    /// as separate series entries). `None` = no filtering.
-    language: Option<String>,
+    /// as separate series entries). `None` = no filtering. Behind a std mutex
+    /// so Settings reload can update it from sync code without rebuilding the
+    /// client (request throttling still uses the async mutex below).
+    language: StdMutex<Option<String>>,
     last_request: Mutex<Option<Instant>>,
 }
 
@@ -60,9 +63,18 @@ impl HardcoverClient {
             client: Client::new(),
             min_request_interval_ms,
             max_retries,
-            language,
+            language: StdMutex::new(language),
             last_request: Mutex::new(None),
         }
+    }
+
+    /// Hot-reloads the edition-language filter from Settings without rebuilding
+    /// the client (used by the dashboard reload path).
+    pub fn set_language(&self, language: Option<String>) {
+        let language = language
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty());
+        *self.language.lock().unwrap_or_else(|e| e.into_inner()) = language;
     }
 
     /// Hardcover's production GraphQL endpoint, parsed from `DEFAULT_ENDPOINT`.
@@ -168,7 +180,8 @@ impl HardcoverClient {
     /// any edition in the wanted language, or no language data at all (never
     /// drop a book Hardcover hasn't tagged yet).
     fn book_matches_language(&self, book: &BookRow) -> bool {
-        let Some(wanted) = &self.language else {
+        let language = self.language.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(wanted) = language.as_ref() else {
             return true;
         };
         let codes: Vec<&str> = book

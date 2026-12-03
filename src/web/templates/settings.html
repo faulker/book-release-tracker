@@ -35,8 +35,10 @@
 <h1>Settings</h1>
 <p class="lede">Edits <code>{{ config_path }}</code> directly. Comments in the file are not preserved on save.</p>
 <div class="flash" role="note">
-  <strong>Changes apply after the daemon restarts.</strong>
-  Saving updates the config file only; the running process keeps its current settings until you restart it.
+  <strong>Some settings apply live; others need a daemon restart.</strong>
+  Saving (or Reload live settings) applies check interval, timezone, library ids, run timeout, and Hardcover language immediately.
+  Bind address, dashboard enabled, API tokens/keys, Audnexus, notification channels, and database path still need a process restart.
+  Disabling the dashboard only takes effect after restart, so you are not locked out of this page mid-session.
 </div>
 
 {% if !flash.is_empty() %}
@@ -227,8 +229,10 @@
 
   <div class="actions">
     <button type="submit">Save settings</button>
+    <button type="submit" class="ghost" formaction="/settings/reload" formnovalidate>Reload live settings</button>
   </div>
 </form>
+<p class="muted">Reload live settings re-reads the file on disk and applies interval, timezone, library ids, run timeout, and Hardcover language without rewriting the form. Use it after editing <code>config.toml</code> by hand.</p>
 <script>
   // Warn before saving with Dashboard -> Enabled unchecked: that locks the
   // user out after the next restart (no dashboard auth, but no UI either).

@@ -239,7 +239,7 @@ pub async fn upsert_known_release(
         r#"
         INSERT INTO known_releases (
             series_id, source_book_id, title, position, release_date, status, asin,
-            first_seen_at, upcoming_notified_at, released_notified_at,
+            first_seen_at, upcoming_notified_at, released_notified_at, dismissed_at,
             primary_source_book_id, collapse_reason
         )
         VALUES (
@@ -250,6 +250,9 @@ pub async fn upsert_known_release(
             (SELECT released_notified_at FROM known_releases
               WHERE source_book_id = ? AND released_notified_at IS NOT NULL
               ORDER BY released_notified_at LIMIT 1),
+            (SELECT dismissed_at FROM known_releases
+              WHERE source_book_id = ? AND dismissed_at IS NOT NULL
+              ORDER BY dismissed_at LIMIT 1),
             ?, ?
         )
         ON CONFLICT(series_id, source_book_id) DO UPDATE SET
@@ -271,6 +274,7 @@ pub async fn upsert_known_release(
     .bind(status)
     .bind(asin)
     .bind(Utc::now())
+    .bind(source_book_id)
     .bind(source_book_id)
     .bind(source_book_id)
     .bind(primary_source_book_id)
@@ -592,6 +596,7 @@ pub async fn list_new_releases(pool: &SqlitePool) -> Result<Vec<KnownRelease>, Q
         WHERE kr.status = 'released'
           AND s.match_status != 'ignored'
           AND s.archived_at IS NULL
+          AND kr.dismissed_at IS NULL
           AND ({primary})
           AND ({dedupe})
         ORDER BY kr.release_date DESC
@@ -782,6 +787,7 @@ pub async fn list_new_releases_page(
         WHERE kr.status = 'released'
           AND s.match_status != 'ignored'
           AND s.archived_at IS NULL
+          AND kr.dismissed_at IS NULL
           AND ({primary})
           AND ({dedupe})
           AND (
@@ -819,6 +825,7 @@ pub async fn list_new_releases_page(
         WHERE kr.status = 'released'
           AND s.match_status != 'ignored'
           AND s.archived_at IS NULL
+          AND kr.dismissed_at IS NULL
           AND ({primary})
           AND ({dedupe})
           AND (
@@ -866,6 +873,221 @@ pub async fn get_known_release(
         .await?;
 
     Ok(row)
+}
+
+/// Marks a release dismissed so it stays off `/new` across subsequent syncs.
+/// Idempotent; returns whether a row was updated.
+pub async fn dismiss_release(pool: &SqlitePool, release_id: i64) -> Result<bool, QueryError> {
+    let result = sqlx::query(
+        r#"
+        UPDATE known_releases
+        SET dismissed_at = COALESCE(dismissed_at, ?)
+        WHERE id = ?
+        "#,
+    )
+    .bind(Utc::now())
+    .bind(release_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Outcome of merging `discard_id` into `keeper_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesMergeResult {
+    pub keeper_id: i64,
+    pub discarded_id: i64,
+    pub moved_owned: u64,
+    pub moved_releases: u64,
+    pub merged_releases: u64,
+}
+
+/// Merges `discard_id` into `keeper_id` inside one transaction: owned books
+/// and known releases move (Hardcover book ids already on the keeper absorb
+/// the discarder, keeping the earlier notification/dismiss stamps and any
+/// watch), then the discarder series row is deleted. Series overrides keyed
+/// by the discarder's normalized ABS name are removed; the keeper's match
+/// and override are left alone. Caller must confirm both ids exist and differ.
+pub async fn merge_series(
+    pool: &SqlitePool,
+    keeper_id: i64,
+    discard_id: i64,
+) -> Result<SeriesMergeResult, QueryError> {
+    if keeper_id == discard_id {
+        return Err(QueryError::Sqlx(sqlx::Error::Protocol(
+            "cannot merge a series into itself".into(),
+        )));
+    }
+
+    let mut tx = pool.begin().await?;
+
+    let keeper = sqlx::query_as::<_, Series>("SELECT * FROM series WHERE id = ?")
+        .bind(keeper_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| sqlx::Error::RowNotFound)?;
+    let discard = sqlx::query_as::<_, Series>("SELECT * FROM series WHERE id = ?")
+        .bind(discard_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| sqlx::Error::RowNotFound)?;
+
+    // If the keeper has no Hardcover match yet, adopt the discarder's.
+    if keeper.hardcover_series_id.is_none()
+        && matches!(
+            discard.match_status,
+            MatchStatus::Matched | MatchStatus::Overridden
+        )
+        && let Some(hc_id) = discard.hardcover_series_id.as_deref()
+    {
+        sqlx::query(
+            r#"
+            UPDATE series SET
+                hardcover_series_id = ?,
+                hardcover_name = ?,
+                hardcover_slug = ?,
+                match_status = ?,
+                is_completed = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(hc_id)
+        .bind(discard.hardcover_name.as_deref())
+        .bind(discard.hardcover_slug.as_deref())
+        .bind(discard.match_status)
+        .bind(discard.is_completed)
+        .bind(keeper_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // Owned books: reassign; drop discarder copies that collide on abs_item_id.
+    let moved_owned = sqlx::query(
+        r#"
+        UPDATE owned_books SET series_id = ?
+        WHERE series_id = ?
+          AND abs_item_id NOT IN (SELECT abs_item_id FROM owned_books WHERE series_id = ?)
+        "#,
+    )
+    .bind(keeper_id)
+    .bind(discard_id)
+    .bind(keeper_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query("DELETE FROM owned_books WHERE series_id = ?")
+        .bind(discard_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let discard_releases: Vec<KnownRelease> =
+        sqlx::query_as("SELECT * FROM known_releases WHERE series_id = ?")
+            .bind(discard_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+    let mut moved_releases = 0u64;
+    let mut merged_releases = 0u64;
+    for release in discard_releases {
+        let existing: Option<KnownRelease> = sqlx::query_as(
+            "SELECT * FROM known_releases WHERE series_id = ? AND source_book_id = ?",
+        )
+        .bind(keeper_id)
+        .bind(&release.source_book_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(keeper_release) = existing {
+            // Prefer earliest notify/dismiss stamps; retarget watches.
+            sqlx::query(
+                r#"
+                UPDATE known_releases SET
+                    upcoming_notified_at = CASE
+                        WHEN upcoming_notified_at IS NULL THEN ?
+                        WHEN ? IS NOT NULL AND ? < upcoming_notified_at THEN ?
+                        ELSE upcoming_notified_at END,
+                    released_notified_at = CASE
+                        WHEN released_notified_at IS NULL THEN ?
+                        WHEN ? IS NOT NULL AND ? < released_notified_at THEN ?
+                        ELSE released_notified_at END,
+                    dismissed_at = CASE
+                        WHEN dismissed_at IS NULL THEN ?
+                        WHEN ? IS NOT NULL AND ? < dismissed_at THEN ?
+                        ELSE dismissed_at END
+                WHERE id = ?
+                "#,
+            )
+            .bind(release.upcoming_notified_at)
+            .bind(release.upcoming_notified_at)
+            .bind(release.upcoming_notified_at)
+            .bind(release.upcoming_notified_at)
+            .bind(release.released_notified_at)
+            .bind(release.released_notified_at)
+            .bind(release.released_notified_at)
+            .bind(release.released_notified_at)
+            .bind(release.dismissed_at)
+            .bind(release.dismissed_at)
+            .bind(release.dismissed_at)
+            .bind(release.dismissed_at)
+            .bind(keeper_release.id)
+            .execute(&mut *tx)
+            .await?;
+
+            // Move watches onto the keeper release when it has none yet.
+            sqlx::query(
+                r#"
+                UPDATE watches SET known_release_id = ?
+                WHERE known_release_id = ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM watches WHERE known_release_id = ?
+                  )
+                "#,
+            )
+            .bind(keeper_release.id)
+            .bind(release.id)
+            .bind(keeper_release.id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM watches WHERE known_release_id = ?")
+                .bind(release.id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM known_releases WHERE id = ?")
+                .bind(release.id)
+                .execute(&mut *tx)
+                .await?;
+            merged_releases += 1;
+        } else {
+            sqlx::query("UPDATE known_releases SET series_id = ? WHERE id = ?")
+                .bind(keeper_id)
+                .bind(release.id)
+                .execute(&mut *tx)
+                .await?;
+            moved_releases += 1;
+        }
+    }
+
+    // Drop override keyed by the discarded ABS name so it cannot resurrect.
+    let discarded_key = crate::matching::normalize_series_name(&discard.abs_name);
+    sqlx::query("DELETE FROM series_overrides WHERE abs_name_normalized = ?")
+        .bind(discarded_key)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM series WHERE id = ?")
+        .bind(discard_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
+    Ok(SeriesMergeResult {
+        keeper_id,
+        discarded_id: discard_id,
+        moved_owned,
+        moved_releases,
+        merged_releases,
+    })
 }
 
 /// Adds a release to the watch list, or updates its reminder window if
@@ -2986,5 +3208,153 @@ mod tests {
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].abs_name, "Series A");
         assert!(completed[0].is_completed);
+    }
+
+    #[tokio::test]
+    async fn dismiss_release_survives_upsert_and_hides_from_new_list() {
+        let pool = crate::db::init(":memory:").await.expect("init");
+        let today = Utc::now().date_naive();
+        let series = upsert_series(&pool, "abs-1", "Series", false)
+            .await
+            .expect("series");
+        let release = upsert_known_release(
+            &pool,
+            series.id,
+            "hc-1",
+            "Book",
+            Some(1.0),
+            Some(today - chrono::Duration::days(1)),
+            ReleaseStatus::Released,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("release");
+
+        assert!(dismiss_release(&pool, release.id).await.expect("dismiss"));
+        let again = upsert_known_release(
+            &pool,
+            series.id,
+            "hc-1",
+            "Book",
+            Some(1.0),
+            Some(today - chrono::Duration::days(1)),
+            ReleaseStatus::Released,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("upsert again");
+        assert!(again.dismissed_at.is_some());
+
+        let (rows, total) = list_new_releases_page(&pool, None, true, None, 50, 0, today)
+            .await
+            .expect("list");
+        assert_eq!(total, 0);
+        assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_series_moves_owned_releases_and_watches() {
+        let pool = crate::db::init(":memory:").await.expect("init");
+        let today = Utc::now().date_naive();
+        let keeper = upsert_series(&pool, "abs-k", "Keeper", false)
+            .await
+            .expect("keeper");
+        let discard = upsert_series(&pool, "abs-d", "Discard", false)
+            .await
+            .expect("discard");
+        set_series_match(
+            &pool,
+            discard.id,
+            Some("hc-d"),
+            Some("Discard HC"),
+            Some("discard"),
+            MatchStatus::Matched,
+            Some(false),
+        )
+        .await
+        .expect("match discard");
+
+        upsert_owned_book(
+            &pool, discard.id, "item-1", "Owned", None, None, None, None, None,
+        )
+        .await
+        .expect("owned");
+        let moved = upsert_known_release(
+            &pool,
+            discard.id,
+            "hc-book-moved",
+            "Only on discard",
+            Some(1.0),
+            Some(today + chrono::Duration::days(5)),
+            ReleaseStatus::Upcoming,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("moved release");
+        add_watch(&pool, moved.id, -1).await.expect("watch");
+
+        let shared_keeper = upsert_known_release(
+            &pool,
+            keeper.id,
+            "hc-shared",
+            "Shared",
+            Some(2.0),
+            Some(today),
+            ReleaseStatus::Released,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("keeper shared");
+        let shared_discard = upsert_known_release(
+            &pool,
+            discard.id,
+            "hc-shared",
+            "Shared",
+            Some(2.0),
+            Some(today),
+            ReleaseStatus::Released,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("discard shared");
+        dismiss_release(&pool, shared_discard.id)
+            .await
+            .expect("dismiss discard copy");
+
+        let result = merge_series(&pool, keeper.id, discard.id)
+            .await
+            .expect("merge");
+        assert_eq!(result.moved_owned, 1);
+        assert_eq!(result.moved_releases, 1);
+        assert_eq!(result.merged_releases, 1);
+        assert!(get_series(&pool, discard.id).await.expect("q").is_none());
+
+        let keeper_row = get_series(&pool, keeper.id).await.expect("q").expect("k");
+        assert_eq!(keeper_row.hardcover_series_id.as_deref(), Some("hc-d"));
+
+        let releases = known_releases_for_series(&pool, keeper.id)
+            .await
+            .expect("releases");
+        assert_eq!(releases.len(), 2);
+        let shared = releases
+            .iter()
+            .find(|r| r.source_book_id == "hc-shared")
+            .expect("shared");
+        assert_eq!(shared.id, shared_keeper.id);
+        assert!(shared.dismissed_at.is_some());
+
+        let watches = list_watched_releases(&pool).await.expect("watches");
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].series_id, keeper.id);
     }
 }
