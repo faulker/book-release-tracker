@@ -20,6 +20,7 @@ use crate::db::queries::{self, QueryError};
 use crate::matching::normalize_series_name;
 
 use super::AppState;
+use super::paging::{DateWindow, PageQuery, PageRequest, Pager};
 
 /// How many check runs the status page shows.
 const RUN_HISTORY_LIMIT: i64 = 20;
@@ -176,21 +177,80 @@ struct AuthorLink {
 #[template(path = "upcoming.html")]
 pub struct UpcomingTemplate {
     rows: Vec<ReleaseRow>,
+    pager: Pager,
+    window_all: bool,
+    window_default_href: String,
+    window_all_href: String,
+    watched_filter: String,
+}
+
+/// Query string for `/upcoming`: paging, search, 90-day/All window, watch filter.
+#[derive(Debug, Deserialize)]
+pub struct UpcomingQuery {
+    #[serde(flatten)]
+    page: PageQuery,
+    #[serde(default)]
+    window: Option<String>,
+    /// `watched`, `unwatched`, or empty for all.
+    #[serde(default)]
+    watched: Option<String>,
 }
 
 /// `GET /upcoming`: releases with status `upcoming`, soonest first, unknown
-/// (and bogus) dates last.
-pub async fn upcoming(State(state): State<AppState>) -> Result<UpcomingTemplate, WebError> {
-    let mut releases = queries::list_upcoming_releases(&state.pool).await?;
-    // SQL orders by raw dates; re-sort so year-0013-style noise lands last.
-    releases.sort_by(|a, b| {
-        cmp_date_asc(
-            plausible_date(a.release_date),
-            plausible_date(b.release_date),
-        )
-    });
+/// (and bogus) dates last. Defaults to the next 90 days; undated books stay
+/// in that default window. `window=all` shows everything.
+pub async fn upcoming(
+    State(state): State<AppState>,
+    Query(query): Query<UpcomingQuery>,
+) -> Result<UpcomingTemplate, WebError> {
+    let req = PageRequest::from_query(&query.page);
+    let window = DateWindow::parse(query.window.as_deref());
+    let watched = match query.watched.as_deref().map(str::trim) {
+        Some("watched") => Some(true),
+        Some("unwatched") => Some(false),
+        _ => None,
+    };
+    let watched_filter = match watched {
+        Some(true) => "watched",
+        Some(false) => "unwatched",
+        None => "",
+    }
+    .to_string();
+    let today = Utc::now().date_naive();
+    let (releases, total) = queries::list_upcoming_releases_page(
+        &state.pool,
+        req.like_pattern().as_deref(),
+        window.is_all(),
+        Some(super::paging::DEFAULT_WINDOW_DAYS),
+        watched,
+        req.limit(),
+        req.offset(),
+        today,
+    )
+    .await?;
     let rows = release_rows(&state.pool, &releases).await?;
-    Ok(UpcomingTemplate { rows })
+    let window_value = window.as_query_value();
+    let extra = [
+        ("window", window_value.as_str()),
+        ("watched", watched_filter.as_str()),
+    ];
+    let pager = Pager::build("/upcoming", &req, total, &extra);
+    Ok(UpcomingTemplate {
+        rows,
+        pager,
+        window_all: window.is_all(),
+        window_default_href: list_href(
+            "/upcoming",
+            &req,
+            &[("window", "90"), ("watched", watched_filter.as_str())],
+        ),
+        window_all_href: list_href(
+            "/upcoming",
+            &req,
+            &[("window", "all"), ("watched", watched_filter.as_str())],
+        ),
+        watched_filter,
+    })
 }
 
 /// New-releases page.
@@ -198,19 +258,66 @@ pub async fn upcoming(State(state): State<AppState>) -> Result<UpcomingTemplate,
 #[template(path = "new.html")]
 pub struct NewTemplate {
     rows: Vec<ReleaseRow>,
+    pager: Pager,
+    window_all: bool,
+    window_default_href: String,
+    window_all_href: String,
 }
 
-/// `GET /new`: releases with status `released`, newest first.
-pub async fn new_releases(State(state): State<AppState>) -> Result<NewTemplate, WebError> {
-    let mut releases = queries::list_new_releases(&state.pool).await?;
-    releases.sort_by(|a, b| {
-        cmp_date_desc(
-            plausible_date(a.release_date),
-            plausible_date(b.release_date),
-        )
-    });
+/// Query string for `/new`: paging, search, and 90-day/All window.
+#[derive(Debug, Deserialize)]
+pub struct NewQuery {
+    #[serde(flatten)]
+    page: PageQuery,
+    #[serde(default)]
+    window: Option<String>,
+}
+
+/// `GET /new`: releases with status `released`, newest first. Defaults to the
+/// last 90 days; undated released books stay in that default window.
+pub async fn new_releases(
+    State(state): State<AppState>,
+    Query(query): Query<NewQuery>,
+) -> Result<NewTemplate, WebError> {
+    let req = PageRequest::from_query(&query.page);
+    let window = DateWindow::parse(query.window.as_deref());
+    let today = Utc::now().date_naive();
+    let (releases, total) = queries::list_new_releases_page(
+        &state.pool,
+        req.like_pattern().as_deref(),
+        window.is_all(),
+        Some(super::paging::DEFAULT_WINDOW_DAYS),
+        req.limit(),
+        req.offset(),
+        today,
+    )
+    .await?;
     let rows = release_rows(&state.pool, &releases).await?;
-    Ok(NewTemplate { rows })
+    let window_value = window.as_query_value();
+    let pager = Pager::build("/new", &req, total, &[("window", window_value.as_str())]);
+    Ok(NewTemplate {
+        rows,
+        pager,
+        window_all: window.is_all(),
+        window_default_href: list_href("/new", &req, &[("window", "90")]),
+        window_all_href: list_href("/new", &req, &[("window", "all")]),
+    })
+}
+
+/// Builds a list URL that resets to page 1, keeping search and page size.
+fn list_href(path: &str, req: &PageRequest, extra: &[(&str, &str)]) -> String {
+    Pager::build(
+        path,
+        &PageRequest {
+            page: 1,
+            per_page: req.per_page,
+            q: req.q.clone(),
+        },
+        0,
+        extra,
+    )
+    .per_page_50_href
+    .replacen("per_page=50", &format!("per_page={}", req.per_page), 1)
 }
 
 /// Builds display rows for a list of releases, resolving each `series_id` to
@@ -496,6 +603,7 @@ pub async fn remove_watch(
 #[template(path = "authors.html")]
 pub struct AuthorsTemplate {
     rows: Vec<AuthorRow>,
+    pager: Pager,
 }
 
 /// One author on the authors page.
@@ -507,8 +615,20 @@ struct AuthorRow {
 }
 
 /// `GET /authors`: distinct owned-book authors, with a watch toggle.
-pub async fn authors(State(state): State<AppState>) -> Result<AuthorsTemplate, WebError> {
-    let rows = queries::list_authors(&state.pool).await?;
+pub async fn authors(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Result<AuthorsTemplate, WebError> {
+    let req = PageRequest::from_query(&query);
+    let needle = req.q.trim();
+    let (rows, total) = queries::list_authors_page(
+        &state.pool,
+        (!needle.is_empty()).then_some(needle),
+        req.limit(),
+        req.offset(),
+    )
+    .await?;
+    let pager = Pager::build("/authors", &req, total, &[]);
     Ok(AuthorsTemplate {
         rows: rows
             .into_iter()
@@ -519,6 +639,7 @@ pub async fn authors(State(state): State<AppState>) -> Result<AuthorsTemplate, W
                 name: row.name,
             })
             .collect(),
+        pager,
     })
 }
 
@@ -678,6 +799,20 @@ fn cmp_date_desc(a: Option<NaiveDate>, b: Option<NaiveDate>) -> std::cmp::Orderi
 #[template(path = "series.html")]
 pub struct SeriesTemplate {
     rows: Vec<SeriesRow>,
+    pager: Pager,
+    state: String,
+    hide_unscheduled: bool,
+}
+
+/// Query string for `/series`: paging, search, status filter, scheduled toggle.
+#[derive(Debug, Deserialize)]
+pub struct SeriesQuery {
+    #[serde(flatten)]
+    page: PageQuery,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    hide_unscheduled: Option<String>,
 }
 
 /// One series on the overview page, pre-formatted. When a next release is
@@ -695,21 +830,46 @@ struct SeriesRow {
     ignored: bool,
     /// No longer listed in ABS; hidden unless the archived filter is chosen.
     archived: bool,
-    /// "1" when a next release is scheduled, "0" otherwise; rendered as a
-    /// data attribute the hide-unscheduled toggle filters on.
-    scheduled: &'static str,
     next_title: String,
     next_date: String,
     next_when: String,
     last_release: String,
 }
 
-/// `GET /series`: all tracked series with authors, next scheduled release,
-/// and last release date.
-pub async fn series(State(state): State<AppState>) -> Result<SeriesTemplate, WebError> {
+/// `GET /series`: tracked series with authors, next scheduled release, and
+/// last release date. Supports search, status filter, and pagination.
+pub async fn series(
+    State(state): State<AppState>,
+    Query(query): Query<SeriesQuery>,
+) -> Result<SeriesTemplate, WebError> {
     let today = Utc::now().date_naive();
-    let overview = queries::list_series_overview(&state.pool, today).await?;
+    let req = PageRequest::from_query(&query.page);
+    let state_filter = queries::SeriesStateFilter::parse(query.state.as_deref());
+    let hide_unscheduled = query.hide_unscheduled.as_deref().is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    });
+    let (overview, total) = queries::list_series_overview_page(
+        &state.pool,
+        today,
+        req.like_pattern().as_deref(),
+        state_filter,
+        hide_unscheduled,
+        req.limit(),
+        req.offset(),
+    )
+    .await?;
     let watched_authors = queries::watched_author_keys(&state.pool).await?;
+    let state_value = state_filter.as_query_value().to_string();
+    let hide_value = if hide_unscheduled { "1" } else { "" };
+    let pager = Pager::build(
+        "/series",
+        &req,
+        total,
+        &[
+            ("state", state_value.as_str()),
+            ("hide_unscheduled", hide_value),
+        ],
+    );
 
     Ok(SeriesTemplate {
         rows: overview
@@ -725,7 +885,6 @@ pub async fn series(State(state): State<AppState>) -> Result<SeriesTemplate, Web
                     status: series_status_label(row.match_status, row.archived_at.is_some()),
                     ignored: row.match_status == MatchStatus::Ignored,
                     archived: row.archived_at.is_some(),
-                    scheduled: if has_next { "1" } else { "0" },
                     next_title: if has_next {
                         row.next_title.unwrap_or_default()
                     } else {
@@ -748,6 +907,9 @@ pub async fn series(State(state): State<AppState>) -> Result<SeriesTemplate, Web
                 }
             })
             .collect(),
+        pager,
+        state: state_value,
+        hide_unscheduled,
     })
 }
 
@@ -911,6 +1073,7 @@ pub async fn set_ignore(
 #[template(path = "unmatched.html")]
 pub struct UnmatchedTemplate {
     rows: Vec<UnmatchedRow>,
+    pager: Pager,
 }
 
 /// One series awaiting a manual match decision, or one matched by hand
@@ -927,10 +1090,18 @@ struct UnmatchedRow {
 /// `GET /unmatched`: series the matcher could not resolve, plus series
 /// matched by manual override so the id can be changed. Ignored series are
 /// hidden here (unignore them from the series page).
-pub async fn unmatched(State(state): State<AppState>) -> Result<UnmatchedTemplate, WebError> {
-    let mut series =
-        queries::get_series_by_match_status(&state.pool, MatchStatus::Unmatched).await?;
-    series.extend(queries::get_series_by_match_status(&state.pool, MatchStatus::Overridden).await?);
+pub async fn unmatched(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> Result<UnmatchedTemplate, WebError> {
+    let req = PageRequest::from_query(&query);
+    let (series, total) = queries::list_unmatched_page(
+        &state.pool,
+        req.like_pattern().as_deref(),
+        req.limit(),
+        req.offset(),
+    )
+    .await?;
     let author_map = queries::authors_by_series(&state.pool).await?;
     let watched_authors = queries::watched_author_keys(&state.pool).await?;
 
@@ -948,7 +1119,8 @@ pub async fn unmatched(State(state): State<AppState>) -> Result<UnmatchedTemplat
             hardcover_id,
         });
     }
-    Ok(UnmatchedTemplate { rows })
+    let pager = Pager::build("/unmatched", &req, total, &[]);
+    Ok(UnmatchedTemplate { rows, pager })
 }
 
 /// Form body for `POST /overrides`. `ignore` is a checkbox, so it's absent
@@ -2201,8 +2373,8 @@ to = ""
             .expect("fetch series");
         assert_eq!(series.match_status, MatchStatus::Ignored);
 
-        // The series page now shows an unignore action for it.
-        let (_, body) = get_page(&app, "/series").await;
+        // Ignored series are hidden by the default "active" filter; open that view.
+        let (_, body) = get_page(&app, "/series?state=ignored").await;
         assert!(body.contains("Unignore"), "{body}");
     }
 
@@ -2260,8 +2432,9 @@ to = ""
 
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("pirateaba"), "{body}");
-        // Filter input targets the releases table.
-        assert!(body.contains(r#"data-filter="upcoming-table""#), "{body}");
+        // Server-side search form posts back to /upcoming.
+        assert!(body.contains(r#"action="/upcoming""#), "{body}");
+        assert!(body.contains(r#"name="q""#), "{body}");
     }
 
     /// Id of the seeded release with the given Hardcover book id.
@@ -2283,22 +2456,11 @@ to = ""
 
         let (_, body) = get_page(&app, "/upcoming").await;
 
-        assert!(
-            body.contains(r#"data-state="watched" class="row-watched""#),
-            "{body}"
-        );
-        assert!(
-            body.contains(r#"data-state-filter="upcoming-table""#),
-            "{body}"
-        );
-        assert!(
-            body.contains(r#"<option value="watched">Watched</option>"#),
-            "{body}"
-        );
-        assert!(
-            body.contains(r#"<option value="unwatched">Unwatched</option>"#),
-            "{body}"
-        );
+        assert!(body.contains(r#"class="row-watched""#), "{body}");
+        assert!(body.contains(r#"<option value="watched""#), "{body}");
+        assert!(body.contains(r#"<option value="unwatched""#), "{body}");
+        assert!(body.contains("Next 90 days"), "{body}");
+        assert!(body.contains(">All</a>"), "{body}");
     }
 
     #[tokio::test]
@@ -2311,22 +2473,18 @@ to = ""
         )
         .await;
 
-        let (_, body) = get_page(&app, "/series").await;
+        let (_, active) = get_page(&app, "/series").await;
+        // Default state=active hides ignored series server-side.
+        assert!(!active.contains("Mother of Learning"), "{active}");
+        assert!(
+            active.contains(r#"<option value="active" selected"#)
+                || active.contains(r#"value="active" selected"#),
+            "{active}"
+        );
 
-        assert!(
-            body.contains(r#"data-state="ignored" class="row-ignored""#),
-            "{body}"
-        );
-        assert!(body.contains(r#"data-state="active""#), "{body}");
-        assert!(
-            body.contains(r#"data-state-filter="series-table""#),
-            "{body}"
-        );
-        // "Not ignored" is the default selection, so ignored rows start hidden.
-        assert!(
-            body.contains(r#"<option value="active" selected>"#),
-            "{body}"
-        );
+        let (_, ignored) = get_page(&app, "/series?state=ignored").await;
+        assert!(ignored.contains("Mother of Learning"), "{ignored}");
+        assert!(ignored.contains(r#"class="row-ignored""#), "{ignored}");
     }
 
     #[tokio::test]
@@ -2337,13 +2495,11 @@ to = ""
             .await
             .expect("archive");
 
-        let (_, body) = get_page(&app, "/series").await;
-        assert!(
-            body.contains(r#"data-state="archived" class="row-ignored""#),
-            "{body}"
-        );
-        assert!(body.contains(r#"<option value="archived">"#), "{body}");
+        let (_, body) = get_page(&app, "/series?state=archived").await;
+        assert!(body.contains(r#"class="row-ignored""#), "{body}");
+        assert!(body.contains(r#"<option value="archived""#), "{body}");
         assert!(body.contains("status-archived"), "{body}");
+        assert!(body.contains("Mother of Learning"), "{body}");
 
         let (_, body) = get_page(&app, "/unmatched").await;
         assert!(!body.contains("Mother of Learning"), "{body}");
@@ -2681,13 +2837,73 @@ to = ""
         let (status, body) = get_page(&app, "/series").await;
 
         assert_eq!(status, StatusCode::OK);
-        // Matched series has a scheduled next book; unmatched one doesn't.
-        assert!(body.contains(r#"data-scheduled="1""#), "{body}");
-        assert!(body.contains(r#"data-scheduled="0""#), "{body}");
+        // Server-side hide-unscheduled checkbox and pager controls.
+        assert!(body.contains(r#"name="hide_unscheduled""#), "{body}");
+        assert!(body.contains("Per page"), "{body}");
+        assert!(body.contains("Showing "), "{body}");
+    }
+
+    #[tokio::test]
+    async fn upcoming_page_paginates_and_defaults_to_ninety_day_window() {
+        let (app, pool, _rx) = seeded_app().await;
+        let today = Utc::now().date_naive();
+        // Outside the default 90-day window.
+        upsert_known_release(
+            &pool,
+            1,
+            "hc-far",
+            "Far Away Book",
+            Some(10.0),
+            Some(today + ChronoDuration::days(120)),
+            ReleaseStatus::Upcoming,
+            None,
+        )
+        .await
+        .expect("seed far release");
+
+        let (_, default_body) = get_page(&app, "/upcoming").await;
+        assert!(default_body.contains("Book Two"), "{default_body}");
+        assert!(!default_body.contains("Far Away Book"), "{default_body}");
+        assert!(default_body.contains("Next 90 days"), "{default_body}");
+
+        let (_, all_body) = get_page(&app, "/upcoming?window=all").await;
+        assert!(all_body.contains("Far Away Book"), "{all_body}");
         assert!(
-            body.contains(r#"data-toggle-unscheduled="series-table""#),
-            "{body}"
+            all_body.contains("per_page=50") || all_body.contains("Per page"),
+            "{all_body}"
         );
+
+        // Flattened query structs must accept page/per_page (serde_urlencoded
+        // cannot decode u32 through flatten; PageQuery keeps them as strings).
+        let (page_status, page_body) =
+            get_page(&app, "/upcoming?page=1&per_page=25&window=90").await;
+        assert_eq!(page_status, StatusCode::OK, "{page_body}");
+        assert!(page_body.contains("Per page"), "{page_body}");
+        assert!(page_body.contains("page=1&per_page=25"), "{page_body}");
+    }
+
+    #[tokio::test]
+    async fn series_search_filters_by_name() {
+        let (app, _pool, _rx) = seeded_app().await;
+
+        let (_, body) = get_page(&app, "/series?q=Mother").await;
+        assert!(body.contains("Mother of Learning"), "{body}");
+        assert!(!body.contains("The Wandering Inn"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn series_and_new_accept_page_query_integers() {
+        let (app, _pool, _rx) = seeded_app().await;
+
+        let (series_status, series_body) =
+            get_page(&app, "/series?page=1&per_page=25&q=Mother").await;
+        assert_eq!(series_status, StatusCode::OK, "{series_body}");
+        assert!(series_body.contains("Mother of Learning"), "{series_body}");
+        assert!(series_body.contains("page=1&per_page=25"), "{series_body}");
+
+        let (new_status, new_body) = get_page(&app, "/new?page=1&per_page=100&window=all").await;
+        assert_eq!(new_status, StatusCode::OK, "{new_body}");
+        assert!(new_body.contains("Per page"), "{new_body}");
     }
 
     #[tokio::test]

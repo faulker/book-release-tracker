@@ -183,6 +183,36 @@
       font-size: 0.875rem; color: var(--muted-foreground);
       display: flex; gap: 0.45rem; align-items: center; cursor: pointer;
     }
+    .filter-bar .window-toggle {
+      display: inline-flex; gap: 0.25rem; align-items: center;
+      border: 1px solid var(--border); border-radius: var(--radius); padding: 0.15rem;
+    }
+    .filter-bar .window-toggle a {
+      text-decoration: none; color: var(--muted-foreground);
+      padding: 0.3rem 0.65rem; border-radius: calc(var(--radius) - 2px); font-weight: 500;
+    }
+    .filter-bar .window-toggle a.is-current {
+      background: var(--muted); color: var(--foreground);
+    }
+    .pager {
+      margin: 1rem 0 0;
+      display: flex; flex-wrap: wrap; gap: 0.75rem 1.25rem; align-items: center;
+    }
+    .pager-summary { margin: 0; }
+    .pager-controls, .pager-size {
+      display: inline-flex; gap: 0.5rem; align-items: center;
+    }
+    .pager-link {
+      text-decoration: none; color: var(--foreground);
+      border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 0.3rem 0.65rem; font-weight: 500;
+    }
+    .pager-link:hover { background: var(--accent); }
+    .pager-link.is-current { background: var(--muted); }
+    .pager-link.disabled {
+      color: var(--muted-foreground); border-color: transparent; cursor: default;
+    }
+    .pager-page { color: var(--muted-foreground); font-size: 0.8125rem; }
 
     .flash, .form-errors {
       border: 1px solid var(--border); border-radius: var(--radius);

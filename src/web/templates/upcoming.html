@@ -4,18 +4,27 @@
 
 {% block content %}
 <h1>Upcoming releases</h1>
-<p class="lede">Upcoming books in tracked series, including ones without a known release date yet. Dated books are listed soonest first; undated ones come last.</p>
-{% if rows.is_empty() %}
-<p class="empty">Nothing upcoming — no tracked series has a dated next book.</p>
-{% else %}
-<div class="filter-bar">
-  <input type="search" data-filter="upcoming-table" placeholder="Filter by series or author&hellip;" aria-label="Filter releases">
-  <select data-state-filter="upcoming-table" aria-label="Filter by watch status">
-    <option value="" selected>All releases</option>
-    <option value="watched">Watched</option>
-    <option value="unwatched">Unwatched</option>
+<p class="lede">Upcoming books in tracked series. By default this shows the next 90 days, plus books without a usable release date (those sort last). Switch to All for the full list. Dated books are listed soonest first.</p>
+
+<form class="filter-bar" method="get" action="/upcoming">
+  <input type="hidden" name="window" value="{% if window_all %}all{% else %}90{% endif %}">
+  <input type="hidden" name="per_page" value="{{ pager.per_page }}">
+  <input type="search" name="q" value="{{ pager.q }}" placeholder="Search series, author, or title&hellip;" aria-label="Search releases">
+  <select name="watched" aria-label="Filter by watch status">
+    <option value="" {% if watched_filter.is_empty() %}selected{% endif %}>All releases</option>
+    <option value="watched" {% if watched_filter == "watched" %}selected{% endif %}>Watched</option>
+    <option value="unwatched" {% if watched_filter == "unwatched" %}selected{% endif %}>Unwatched</option>
   </select>
-</div>
+  <div class="window-toggle" role="group" aria-label="Date window">
+    <a class="{% if !window_all %}is-current{% endif %}" href="{{ window_default_href|safe }}">Next 90 days</a>
+    <a class="{% if window_all %}is-current{% endif %}" href="{{ window_all_href|safe }}">All</a>
+  </div>
+  <button type="submit" class="ghost">Search</button>
+</form>
+
+{% if rows.is_empty() %}
+<p class="empty">{% if !pager.q.is_empty() || window_all %}No matching upcoming books.{% else %}Nothing upcoming in the next 90 days (including undated). Try All, or widen your search.{% endif %}</p>
+{% else %}
 <div class="table-scroll">
 <table id="upcoming-table">
   <thead>
@@ -23,7 +32,7 @@
   </thead>
   <tbody>
   {% for row in rows %}
-  <tr data-search="{{ row.series }} {{ row.author }}" data-state="{% if row.watched %}watched{% else %}unwatched{% endif %}"{% if row.watched %} class="row-watched"{% endif %}>
+  <tr{% if row.watched %} class="row-watched"{% endif %}>
     <td data-label="Series">
       <a href="{{ row.series_url }}">{{ row.series }}</a>
       {% if !row.hardcover_url.is_empty() %}
@@ -61,6 +70,7 @@
   </tbody>
 </table>
 </div>
+{% include "pager.html" %}
 
 <dialog id="watch-dialog">
   <form method="post" action="/watch">
@@ -81,7 +91,6 @@
   </form>
 </dialog>
 <script>
-  // Each Watch button opens the shared dialog, pre-targeted at its release.
   const watchDialog = document.getElementById("watch-dialog");
   for (const button of document.querySelectorAll("button.watch-open")) {
     button.addEventListener("click", () => {

@@ -6,22 +6,25 @@
 <h1>Series</h1>
 <p class="lede">Everything being tracked, soonest release first. Series with a next book show its date; the rest show their most recent release. Ignored series are skipped by every check and hidden from the upcoming, new, and unmatched pages. Series removed from Audiobookshelf are archived (their books dropped) and only show under the Archived filter; they come back on the next check after being re-added. Click a series to see its books and fix its match.</p>
 
-{% if rows.is_empty() %}
-<p class="empty">Nothing tracked yet — run a check to sync series from Audiobookshelf.</p>
-{% else %}
-<div class="filter-bar">
-  <input type="search" data-filter="series-table" placeholder="Filter by series or author&hellip;" aria-label="Filter series">
+<form class="filter-bar" method="get" action="/series">
+  <input type="hidden" name="per_page" value="{{ pager.per_page }}">
+  <input type="search" name="q" value="{{ pager.q }}" placeholder="Search series, author, or next title&hellip;" aria-label="Search series">
   <label class="toggle">
-    <input type="checkbox" data-toggle-unscheduled="series-table">
+    <input type="checkbox" name="hide_unscheduled" value="1"{% if hide_unscheduled %} checked{% endif %}>
     Hide series without a scheduled release
   </label>
-  <select data-state-filter="series-table" aria-label="Filter by status">
-    <option value="">All series (incl. archived)</option>
-    <option value="active" selected>Not ignored</option>
-    <option value="ignored">Ignored</option>
-    <option value="archived">Archived</option>
+  <select name="state" aria-label="Filter by status">
+    <option value="all"{% if state == "all" %} selected{% endif %}>All series (incl. archived)</option>
+    <option value="active"{% if state == "active" %} selected{% endif %}>Not ignored</option>
+    <option value="ignored"{% if state == "ignored" %} selected{% endif %}>Ignored</option>
+    <option value="archived"{% if state == "archived" %} selected{% endif %}>Archived</option>
   </select>
-</div>
+  <button type="submit" class="ghost">Apply</button>
+</form>
+
+{% if rows.is_empty() %}
+<p class="empty">{% if !pager.q.is_empty() %}No series match this search.{% else %}Nothing tracked yet — run a check to sync series from Audiobookshelf.{% endif %}</p>
+{% else %}
 <div class="table-scroll">
 <table id="series-table">
   <thead>
@@ -29,7 +32,7 @@
   </thead>
   <tbody>
   {% for row in rows %}
-  <tr data-search="{{ row.abs_name }} {{ row.authors }}" data-scheduled="{{ row.scheduled }}" data-state="{% if row.archived %}archived{% else if row.ignored %}ignored{% else %}active{% endif %}"{% if row.ignored || row.archived %} class="row-ignored"{% endif %}>
+  <tr{% if row.ignored || row.archived %} class="row-ignored"{% endif %}>
     <td class="title-cell" data-label="Series"><a href="/series/{{ row.id }}">{{ row.abs_name }}</a></td>
     <td class="authors muted" data-label="Author" title="{{ row.authors }}">
       <span class="authors-clip">{% for author in row.author_links %}{% if !loop.first %}, {% endif %}{% if author.watched %}{% include "star.html" %}{% endif %}<a href="{{ author.url }}">{{ author.name }}</a>{% endfor %}</span>
@@ -58,5 +61,6 @@
   </tbody>
 </table>
 </div>
+{% include "pager.html" %}
 {% endif %}
 {% endblock %}

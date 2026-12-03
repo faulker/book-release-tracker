@@ -7,6 +7,7 @@
 //! its override id is saved.
 
 pub mod handlers;
+pub mod paging;
 
 use std::future::Future;
 use std::path::PathBuf;

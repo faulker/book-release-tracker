@@ -5,8 +5,15 @@
 {% block content %}
 <h1>Unmatched series</h1>
 <p class="lede">Series the matcher couldn't resolve, plus ones you matched by hand. Paste a Hardcover series URL or id (or change one you got wrong), or tick ignore to stop trying.</p>
+
+<form class="filter-bar" method="get" action="/unmatched">
+  <input type="hidden" name="per_page" value="{{ pager.per_page }}">
+  <input type="search" name="q" value="{{ pager.q }}" placeholder="Search series or author&hellip;" aria-label="Search unmatched series">
+  <button type="submit" class="ghost">Search</button>
+</form>
+
 {% if rows.is_empty() %}
-<p class="empty">Every series is matched automatically.</p>
+<p class="empty">{% if !pager.q.is_empty() %}No unmatched series match this search.{% else %}Every series is matched automatically.{% endif %}</p>
 {% else %}
 <div class="table-scroll">
 <table>
@@ -34,5 +41,6 @@
   </tbody>
 </table>
 </div>
+{% include "pager.html" %}
 {% endif %}
 {% endblock %}

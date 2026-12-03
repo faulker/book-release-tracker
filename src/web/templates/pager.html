@@ -1,0 +1,27 @@
+{# Shared pagination controls. Expects a `pager` field on the parent template. #}
+{% if pager.total > 0 %}
+<nav class="pager" aria-label="Pagination">
+  <p class="pager-summary muted">
+    Showing {{ pager.from }}–{{ pager.to }} of {{ pager.total }}
+  </p>
+  <div class="pager-controls">
+    {% if !pager.prev_href.is_empty() %}
+    <a class="pager-link" href="{{ pager.prev_href|safe }}">Previous</a>
+    {% else %}
+    <span class="pager-link disabled">Previous</span>
+    {% endif %}
+    <span class="pager-page">Page {{ pager.page }} of {{ pager.total_pages }}</span>
+    {% if !pager.next_href.is_empty() %}
+    <a class="pager-link" href="{{ pager.next_href|safe }}">Next</a>
+    {% else %}
+    <span class="pager-link disabled">Next</span>
+    {% endif %}
+  </div>
+  <div class="pager-size" aria-label="Rows per page">
+    <span class="muted">Per page</span>
+    <a class="pager-link{% if pager.per_page_25_selected %} is-current{% endif %}" href="{{ pager.per_page_25_href|safe }}">25</a>
+    <a class="pager-link{% if pager.per_page_50_selected %} is-current{% endif %}" href="{{ pager.per_page_50_href|safe }}">50</a>
+    <a class="pager-link{% if pager.per_page_100_selected %} is-current{% endif %}" href="{{ pager.per_page_100_href|safe }}">100</a>
+  </div>
+</nav>
+{% endif %}
