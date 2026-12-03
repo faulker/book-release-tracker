@@ -93,6 +93,10 @@ pub struct ItemMetadata {
     pub asin: Option<String>,
     #[serde(default)]
     pub isbn: Option<String>,
+    /// Language tag from ABS (often ISO 639-1). Used to derive the default
+    /// Hardcover language filter when Settings leaves language empty.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 /// Deserializes `series`, which ABS sends as an array of series objects in

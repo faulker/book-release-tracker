@@ -66,6 +66,8 @@ pub struct OwnedBook {
     pub asin: Option<String>,
     pub isbn: Option<String>,
     pub author: Option<String>,
+    /// ABS `metadata.language` when present (often an ISO 639-1 code).
+    pub language: Option<String>,
 }
 
 /// One series joined with its release outlook, for the dashboard series page:
@@ -77,6 +79,7 @@ pub struct SeriesOverview {
     pub abs_name: String,
     pub match_status: MatchStatus,
     pub archived_at: Option<DateTime<Utc>>,
+    pub is_completed: bool,
     /// Distinct authors of owned books in this series, comma-joined by SQL.
     pub authors: Option<String>,
     /// Title of the soonest upcoming release with a future date.
@@ -101,6 +104,11 @@ pub struct KnownRelease {
     pub first_seen_at: DateTime<Utc>,
     pub upcoming_notified_at: Option<DateTime<Utc>>,
     pub released_notified_at: Option<DateTime<Utc>>,
+    /// When set, this row is a collapsed variant of another book in the same
+    /// series (Hardcover `source_book_id` of the primary).
+    pub primary_source_book_id: Option<String>,
+    /// `translation` | `edition` | `box_set` when collapsed; NULL on primaries.
+    pub collapse_reason: Option<String>,
 }
 
 /// A manual ABS-name -> Hardcover-series mapping, edited via the dashboard.

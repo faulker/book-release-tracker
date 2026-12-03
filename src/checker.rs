@@ -322,6 +322,7 @@ async fn sync_abs(
                     non_empty(meta.asin.as_deref()),
                     non_empty(meta.isbn.as_deref()),
                     non_empty(Some(meta.author_name.as_str())),
+                    non_empty(meta.language.as_deref()),
                 )
                 .await?;
                 owned.push(book);
@@ -395,17 +396,29 @@ async fn process_series(
         return Ok(0);
     };
 
-    // Step 4: diff + classify (pure).
+    // Step 4: collapse variants, then diff + classify (pure) on primaries.
+    // Variants are still upserted so series detail can expand them, but they
+    // do not generate notification events of their own.
     let remote = metadata.series_books(&hardcover_series_id).await?;
+    let collapsed = crate::collapse::collapse_remote_books(&remote);
+    let primary_remote: Vec<_> = collapsed
+        .iter()
+        .filter(|c| c.primary_of.is_none())
+        .map(|c| c.book.clone())
+        .collect();
     let known = queries::known_releases_for_series(pool, series.row.id).await?;
     let (events, upserts) = diff_and_classify(
         today,
         series.row.id,
         &series.row.abs_name,
-        &remote,
+        &primary_remote,
         &series.owned,
         &known,
     );
+    let upsert_by_id: HashMap<&str, _> = upserts
+        .iter()
+        .map(|u| (u.source_book_id.as_str(), u))
+        .collect();
 
     // Persist every remote book's state up front, regardless of notification
     // outcome, and remember rows keyed by book identity so events (which
@@ -413,22 +426,40 @@ async fn process_series(
     // A row may already be stamped: the same Hardcover book was notified
     // under a previous series row, and the insert copied those stamps.
     let mut rows: HashMap<EventKey, KnownRelease> = HashMap::new();
-    for upsert in &upserts {
+    for collapsed_book in &collapsed {
+        let book = &collapsed_book.book;
+        let (status, asin) = if let Some(upsert) = upsert_by_id.get(book.source_book_id.as_str()) {
+            (upsert.status, upsert.asin.clone())
+        } else {
+            // Variants are not classified by diff; inherit a conservative
+            // status from their primary when possible, else upcoming.
+            let inherited = collapsed_book
+                .primary_of
+                .as_deref()
+                .and_then(|pid| upsert_by_id.get(pid))
+                .map(|u| u.status)
+                .unwrap_or(crate::db::models::ReleaseStatus::Upcoming);
+            (inherited, book.asin.clone())
+        };
         let row = queries::upsert_known_release(
             pool,
-            upsert.series_id,
-            &upsert.source_book_id,
-            &upsert.title,
-            upsert.position,
-            upsert.release_date,
-            upsert.status,
-            upsert.asin.as_deref(),
+            series.row.id,
+            &book.source_book_id,
+            &book.title,
+            book.position,
+            book.release_date,
+            status,
+            asin.as_deref(),
+            collapsed_book.primary_of.as_deref(),
+            collapsed_book.reason.map(|r| r.as_str()),
         )
         .await?;
-        rows.insert(
-            EventKey::from_book(&upsert.title, upsert.release_date, upsert.position),
-            row,
-        );
+        if collapsed_book.primary_of.is_none() {
+            rows.insert(
+                EventKey::from_book(&book.title, book.release_date, book.position),
+                row,
+            );
+        }
     }
 
     // Drop events this book was already notified for. diff_and_classify only
@@ -492,24 +523,28 @@ async fn resolve_series_match(
 
     if let Some(override_row) = queries::get_series_override(pool, &normalized).await? {
         if override_row.ignore {
-            queries::set_series_match(pool, series.id, None, None, None, MatchStatus::Ignored)
-                .await?;
+            queries::set_series_match(
+                pool,
+                series.id,
+                None,
+                None,
+                None,
+                MatchStatus::Ignored,
+                None,
+            )
+            .await?;
             return Ok(None);
         }
         if let Some(hardcover_series_id) = override_row.hardcover_series_id {
-            let slug = ensure_slug(
-                metadata,
-                series.hardcover_slug.as_deref(),
-                &hardcover_series_id,
-            )
-            .await;
+            let meta = ensure_meta(metadata, series, &hardcover_series_id).await;
             queries::set_series_match(
                 pool,
                 series.id,
                 Some(&hardcover_series_id),
                 series.hardcover_name.as_deref(),
-                slug.as_deref(),
+                meta.slug.as_deref(),
                 MatchStatus::Overridden,
+                Some(meta.is_completed),
             )
             .await?;
             return Ok(Some(hardcover_series_id));
@@ -530,19 +565,15 @@ async fn resolve_series_match(
             MatchStatus::Matched | MatchStatus::Overridden
         )
     {
-        let slug = ensure_slug(
-            metadata,
-            series.hardcover_slug.as_deref(),
-            hardcover_series_id,
-        )
-        .await;
+        let meta = ensure_meta(metadata, series, hardcover_series_id).await;
         queries::set_series_match(
             pool,
             series.id,
             Some(hardcover_series_id),
             series.hardcover_name.as_deref(),
-            slug.as_deref(),
+            meta.slug.as_deref(),
             series.match_status,
+            Some(meta.is_completed),
         )
         .await?;
         return Ok(Some(hardcover_series_id.clone()));
@@ -558,6 +589,7 @@ async fn resolve_series_match(
                 Some(&candidate.name),
                 candidate.slug.as_deref(),
                 MatchStatus::Matched,
+                Some(candidate.is_completed),
             )
             .await?;
             Ok(Some(candidate.source_id.clone()))
@@ -568,30 +600,44 @@ async fn resolve_series_match(
                 ?outcome,
                 "no confident Hardcover match; left unmatched for dashboard review"
             );
-            queries::set_series_match(pool, series.id, None, None, None, MatchStatus::Unmatched)
-                .await?;
+            queries::set_series_match(
+                pool,
+                series.id,
+                None,
+                None,
+                None,
+                MatchStatus::Unmatched,
+                None,
+            )
+            .await?;
             Ok(None)
         }
     }
 }
 
-/// The stored series slug, fetched from the metadata source when missing
-/// (rows matched before slugs were stored, or overrides where only the id is
-/// known). A fetch failure is logged and yields `None`: a missing slug only
-/// costs the dashboard a link, never the check.
-async fn ensure_slug(
+/// Slug + completion flag for a matched series. Prefers the stored slug when
+/// present and still refreshes `is_completed` from Hardcover when possible.
+/// Fetch failures are logged and fall back to the stored slug / not-completed.
+async fn ensure_meta(
     metadata: &dyn MetadataSource,
-    stored: Option<&str>,
+    series: &Series,
     source_series_id: &str,
-) -> Option<String> {
-    if let Some(slug) = stored {
-        return Some(slug.to_string());
-    }
-    match metadata.series_slug(source_series_id).await {
-        Ok(slug) => slug,
+) -> crate::metadata::SeriesMeta {
+    match metadata.series_meta(source_series_id).await {
+        Ok(Some(meta)) => crate::metadata::SeriesMeta {
+            slug: meta.slug.or_else(|| series.hardcover_slug.clone()),
+            is_completed: meta.is_completed,
+        },
+        Ok(None) => crate::metadata::SeriesMeta {
+            slug: series.hardcover_slug.clone(),
+            is_completed: series.is_completed,
+        },
         Err(error) => {
-            warn!(%source_series_id, %error, "could not fetch series slug; leaving unset");
-            None
+            warn!(%source_series_id, %error, "could not fetch series meta; keeping stored values");
+            crate::metadata::SeriesMeta {
+                slug: series.hardcover_slug.clone(),
+                is_completed: series.is_completed,
+            }
         }
     }
 }
@@ -760,6 +806,8 @@ mod tests {
             Some(today + Duration::days(2)),
             ReleaseStatus::Upcoming,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert release");
@@ -800,6 +848,8 @@ mod tests {
             Some(today - Duration::days(1)),
             ReleaseStatus::Released,
             None,
+            None,
+            None,
         )
         .await
         .expect("upsert release");
@@ -829,6 +879,8 @@ mod tests {
             None,
             Some(today + Duration::days(30)),
             ReleaseStatus::Upcoming,
+            None,
+            None,
             None,
         )
         .await
@@ -890,6 +942,8 @@ mod tests {
             first_seen_at: now,
             upcoming_notified_at: Some(now),
             released_notified_at: None,
+            primary_source_book_id: None,
+            collapse_reason: None,
         };
         let mut rows = HashMap::new();
         rows.insert(EventKey::from_event(&data), row.clone());

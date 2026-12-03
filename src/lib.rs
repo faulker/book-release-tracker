@@ -6,8 +6,10 @@
 //! them; Cargo integration tests cannot import from a bin-only crate.
 
 pub mod abs;
+pub mod authors;
 pub mod checker;
 pub mod cli;
+pub mod collapse;
 pub mod config;
 pub mod db;
 pub mod diff;

@@ -22,6 +22,12 @@ pub trait MetadataSource: Send + Sync {
     /// backfill slugs for series matched (or overridden) before the slug was
     /// stored; `None` when the source has no slug for it.
     async fn series_slug(&self, source_series_id: &str) -> Result<Option<String>, MetadataError>;
+    /// Slug plus `is_completed` for a series id. Used when storing or
+    /// refreshing a match so the dashboard can mark finished series.
+    async fn series_meta(
+        &self,
+        source_series_id: &str,
+    ) -> Result<Option<SeriesMeta>, MetadataError>;
     /// The source id of the series with this URL slug (the reverse of
     /// `series_slug`). The dashboard uses it to turn a pasted series page URL
     /// into an override id; `None` when no series has that slug.
@@ -50,6 +56,17 @@ pub struct RemoteBook {
     pub position: Option<f64>,
     pub release_date: Option<NaiveDate>,
     pub asin: Option<String>,
+    /// Distinct edition language codes (ISO 639-1) reported by the source.
+    /// Empty when Hardcover has not tagged the book; used by collapse rules
+    /// to tell leftover translations from alternate editions.
+    pub languages: Vec<String>,
+}
+
+/// Hardcover series fields refreshed when a match is stored or reused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeriesMeta {
+    pub slug: Option<String>,
+    pub is_completed: bool,
 }
 
 /// Errors produced by `MetadataSource` implementations and enrichment clients.

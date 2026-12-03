@@ -90,6 +90,12 @@
     tr.row-watched:hover > td { background: color-mix(in oklch, var(--primary) 12%, var(--background)); }
     tr.row-ignored > td { background: color-mix(in oklch, var(--muted) 65%, var(--background)); color: var(--muted-foreground); }
     tr.row-ignored:hover > td { background: color-mix(in oklch, var(--muted) 80%, var(--background)); }
+    tr.row-completed > td { color: var(--muted-foreground); }
+    .status-completed { color: var(--muted-foreground); }
+    .status-completed::before { color: var(--muted-foreground); }
+    details.variants { margin-top: 0.35rem; font-size: 0.9em; }
+    details.variants summary { cursor: pointer; color: var(--muted-foreground); }
+    details.variants ul { margin: 0.35rem 0 0; padding-left: 1.1rem; }
     td.title-cell { font-weight: 500; }
     td.muted, .muted { color: var(--muted-foreground); }
     .date, .nowrap { white-space: nowrap; }

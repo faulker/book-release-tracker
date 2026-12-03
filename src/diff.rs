@@ -178,6 +178,7 @@ mod tests {
             position,
             release_date,
             asin: None,
+            languages: Vec::new(),
         }
     }
 
@@ -191,6 +192,7 @@ mod tests {
             asin: None,
             isbn: None,
             author: None,
+            language: None,
         }
     }
 
@@ -215,6 +217,8 @@ mod tests {
             first_seen_at: now,
             upcoming_notified_at: upcoming_notified.then_some(now),
             released_notified_at: released_notified.then_some(now),
+            primary_source_book_id: None,
+            collapse_reason: None,
         }
     }
 
