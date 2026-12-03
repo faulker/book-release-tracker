@@ -173,6 +173,15 @@ cargo test              # full test suite (offline; no network or real API keys 
 cargo clippy -- -D warnings
 ```
 
+### Releasing
+
+`.github/workflows/release.yml` builds, tests, and publishes a GitHub Release with tarballs for macOS ARM64, Linux x86_64, and Linux ARM64 (each holds the binary, `config.example.toml`, and this README), plus a `checksums-sha256.txt`.
+
+- **From the Actions tab:** run the Release workflow and pick `patch`, `minor`, or `major`. It bumps from the latest `v*` tag, builds every target, then commits the new version to `Cargo.toml`/`Cargo.lock` on `main` and pushes the tag. Nothing is committed if a build fails.
+- **From a tag:** set the version in `Cargo.toml` yourself, then `git tag v1.2.3 && git push origin v1.2.3`.
+
+If `main` is branch-protected, add a `RELEASE_PAT` secret that can push to it. macOS signing and notarization are optional and turn on when the `APPLE_CERTIFICATE_P12`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, and `APPLE_NOTARY_KEY`/`_KEY_ID`/`_ISSUER_ID` secrets are set; without them the macOS binary ships unsigned.
+
 ### Building for Linux (from macOS)
 
 The dependency tree is fully static-friendly (rustls for TLS, bundled SQLite), so you can cross-compile a self-contained musl binary that runs on any Linux distro with no runtime dependencies:
