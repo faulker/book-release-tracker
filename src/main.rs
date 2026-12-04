@@ -16,7 +16,7 @@ use book_release_tracker::cli::{Cli, Command};
 use book_release_tracker::metadata::audnexus::{self, AudnexusClient};
 use book_release_tracker::metadata::hardcover::HardcoverClient;
 use book_release_tracker::notify::{Notifier, build_notifiers};
-use book_release_tracker::{checker, config, db, web};
+use book_release_tracker::{checker, config, db, update, web};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -29,12 +29,47 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    // Update needs no config, so it runs before config load.
+    if let Command::Update { check } = cli.command {
+        return run_update(check).await;
+    }
+
     let config = config::load(&cli.config)?;
 
     match cli.command {
         Command::Check { partial } => run_check(&config, partial).await,
         Command::Daemon => run_daemon(&config, cli.config.clone()).await,
+        Command::Update { .. } => unreachable!("handled before config load"),
     }
+}
+
+/// Checks GitHub for a newer release and, unless `check_only`, installs it
+/// over the running executable.
+async fn run_update(check_only: bool) -> anyhow::Result<()> {
+    let target = update::current_target()
+        .context("no prebuilt release binaries exist for this platform; build from source")?;
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .context("could not locate the running executable")?;
+    let outcome = update::run(
+        update::GITHUB_API,
+        update::REPO,
+        env!("CARGO_PKG_VERSION"),
+        target,
+        &exe,
+        check_only,
+    )
+    .await?;
+    match outcome {
+        update::Outcome::UpToDate { current } => println!("Already up to date (v{current})."),
+        update::Outcome::Available { current, latest } => println!(
+            "Update available: v{current} -> v{latest}. Run `book-release-tracker update` to install."
+        ),
+        update::Outcome::Updated { from, to } => {
+            println!("Updated v{from} -> v{to} at {}.", exe.display())
+        }
+    }
+    Ok(())
 }
 
 /// Builds the ABS, Hardcover, and optional Audnexus clients from config.

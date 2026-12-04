@@ -34,6 +34,12 @@ pub enum Command {
     },
     /// Run continuously: periodic checks plus the web dashboard.
     Daemon,
+    /// Check GitHub for a newer release and install it over this binary.
+    Update {
+        /// Only report whether an update is available; don't install it.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[cfg(test)]
@@ -83,5 +89,13 @@ mod tests {
             Some("/env/config.toml"),
         );
         assert_eq!(cli.config, PathBuf::from("/flag/config.toml"));
+    }
+
+    #[test]
+    fn update_parses_check_flag() {
+        let cli = parse(&["brt", "update"], None);
+        assert!(matches!(cli.command, Command::Update { check: false }));
+        let cli = parse(&["brt", "update", "--check"], None);
+        assert!(matches!(cli.command, Command::Update { check: true }));
     }
 }

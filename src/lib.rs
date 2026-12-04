@@ -17,4 +17,5 @@ pub mod error;
 pub mod matching;
 pub mod metadata;
 pub mod notify;
+pub mod update;
 pub mod web;

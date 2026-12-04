@@ -166,6 +166,15 @@ Ignoring a series (from `/series` or `/unmatched`) stores an override keyed by n
 
 When a check's ABS sync no longer lists a series, it's archived: its owned books are deleted, but the series row, its Hardcover match, and the known releases (including which alerts already went out, and any watches) are kept. Archived series only show on `/series` under the Archived filter, and their books stay off `/upcoming` and `/new` until the series is back. If the series shows up in ABS again, the next check un-archives it and pulls its owned books back in without repeating alerts that were already sent. The same holds when Audiobookshelf gives a series a new id: a book already notified under the old id is not announced again. A sync that returns no series at all archives nothing, so an empty or misconfigured ABS can't wipe the database. Narrowing `library_ids` counts as removal, so series from libraries you drop get archived too.
 
+### `update`: self-update
+
+```sh
+book-release-tracker update --check   # just report whether a newer release exists
+book-release-tracker update           # download and install it over the current binary
+```
+
+Checks the latest [GitHub release](https://github.com/faulker/book-release-tracker/releases), downloads the tarball for your platform (macOS ARM64, Linux x86_64, Linux ARM64), verifies it against `checksums-sha256.txt`, and replaces the running binary in place. No config file is needed. The binary's directory must be writable by the user running the command (use `sudo` for system paths like `/usr/local/bin`). Restart a running daemon afterwards to pick up the new version.
+
 ## Build & test
 
 ```sh
