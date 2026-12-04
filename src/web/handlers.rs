@@ -186,9 +186,11 @@ pub struct UpcomingTemplate {
     window_default_href: String,
     window_all_href: String,
     watched_filter: String,
+    show_undated: bool,
 }
 
-/// Query string for `/upcoming`: paging, search, 90-day/All window, watch filter.
+/// Query string for `/upcoming`: paging, search, 90-day/All window, watch
+/// filter, and whether to show books without a usable release date.
 #[derive(Debug, Deserialize)]
 pub struct UpcomingQuery {
     #[serde(flatten)]
@@ -198,11 +200,14 @@ pub struct UpcomingQuery {
     /// `watched`, `unwatched`, or empty for all.
     #[serde(default)]
     watched: Option<String>,
+    /// `1` to include undated/bogus-dated books; hidden by default.
+    #[serde(default)]
+    undated: Option<String>,
 }
 
-/// `GET /upcoming`: releases with status `upcoming`, soonest first, unknown
-/// (and bogus) dates last. Defaults to the next 90 days; undated books stay
-/// in that default window. `window=all` shows everything.
+/// `GET /upcoming`: releases with status `upcoming`, soonest first. Defaults
+/// to the next 90 days; `window=all` shows everything. Undated (and bogus)
+/// dates are hidden unless `undated=1`, in which case they sort last.
 pub async fn upcoming(
     State(state): State<AppState>,
     Query(query): Query<UpcomingQuery>,
@@ -220,6 +225,11 @@ pub async fn upcoming(
         None => "",
     }
     .to_string();
+    let show_undated = query
+        .undated
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+    let undated_value = if show_undated { "1" } else { "" };
     let today = Utc::now().date_naive();
     let (releases, total) = queries::list_upcoming_releases_page(
         &state.pool,
@@ -227,6 +237,7 @@ pub async fn upcoming(
         window.is_all(),
         Some(super::paging::DEFAULT_WINDOW_DAYS),
         watched,
+        show_undated,
         req.limit(),
         req.offset(),
         today,
@@ -237,6 +248,7 @@ pub async fn upcoming(
     let extra = [
         ("window", window_value.as_str()),
         ("watched", watched_filter.as_str()),
+        ("undated", undated_value),
     ];
     let pager = Pager::build("/upcoming", &req, total, &extra);
     Ok(UpcomingTemplate {
@@ -246,14 +258,23 @@ pub async fn upcoming(
         window_default_href: list_href(
             "/upcoming",
             &req,
-            &[("window", "90"), ("watched", watched_filter.as_str())],
+            &[
+                ("window", "90"),
+                ("watched", watched_filter.as_str()),
+                ("undated", undated_value),
+            ],
         ),
         window_all_href: list_href(
             "/upcoming",
             &req,
-            &[("window", "all"), ("watched", watched_filter.as_str())],
+            &[
+                ("window", "all"),
+                ("watched", watched_filter.as_str()),
+                ("undated", undated_value),
+            ],
         ),
         watched_filter,
+        show_undated,
     })
 }
 
@@ -2864,6 +2885,45 @@ to = ""
     }
 
     #[tokio::test]
+    async fn upcoming_page_hides_undated_books_unless_toggled() {
+        let (app, pool, _rx) = seeded_app().await;
+        let series_id: i64 = sqlx::query_scalar(
+            "SELECT series_id FROM known_releases WHERE source_book_id = 'hc-b2'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("series id");
+        upsert_known_release(
+            &pool,
+            series_id,
+            "hc-undated",
+            "Mystery Undated Book",
+            Some(9.0),
+            None,
+            ReleaseStatus::Upcoming,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("seed undated release");
+
+        let (_, hidden) = get_page(&app, "/upcoming").await;
+        assert!(hidden.contains("Book Two"), "{hidden}");
+        assert!(!hidden.contains("Mystery Undated Book"), "{hidden}");
+        assert!(hidden.contains(r#"name="undated""#), "{hidden}");
+        assert!(!hidden.contains(r#"value="1" checked"#), "{hidden}");
+
+        let (_, shown) = get_page(&app, "/upcoming?undated=1").await;
+        assert!(shown.contains("Mystery Undated Book"), "{shown}");
+        assert!(shown.contains(r#"value="1" checked"#), "{shown}");
+        assert!(
+            shown.contains("undated=1"),
+            "window links keep the toggle: {shown}"
+        );
+    }
+
+    #[tokio::test]
     async fn upcoming_page_highlights_watched_rows_and_offers_state_filter() {
         let (app, pool, _rx) = seeded_app().await;
         let id = release_id(&pool, "hc-b2").await;
@@ -3988,7 +4048,7 @@ to = ""
         .await
         .expect("seed bogus");
 
-        let (_, body) = get_page(&app, "/upcoming").await;
+        let (_, body) = get_page(&app, "/upcoming?undated=1").await;
         let two = body.find("Book Two").expect("book two");
         let bogus = body.find("Bogus Dated Book").expect("bogus");
         assert!(two < bogus, "plausible dates before unknown: {body}");

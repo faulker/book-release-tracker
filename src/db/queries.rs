@@ -642,6 +642,8 @@ fn cross_series_dedupe_sql(status: &str) -> String {
 /// undated/bogus-dated books (so they stay reachable without switching to All).
 /// `q` is an optional `LIKE` pattern (`%needle%`, already escaped).
 /// `watched` filters to watched (`Some(true)`) or unwatched (`Some(false)`).
+/// `include_undated` keeps undated/bogus-dated books; when false they are
+/// dropped from both the windowed and All views.
 #[allow(clippy::too_many_arguments)]
 pub async fn list_upcoming_releases_page(
     pool: &SqlitePool,
@@ -649,6 +651,7 @@ pub async fn list_upcoming_releases_page(
     window_all: bool,
     window_days: Option<i64>,
     watched: Option<bool>,
+    include_undated: bool,
     limit: i64,
     offset: i64,
     today: NaiveDate,
@@ -692,6 +695,7 @@ pub async fn list_upcoming_releases_page(
             OR (?6 = 'watched' AND w.known_release_id IS NOT NULL)
             OR (?6 = 'unwatched' AND w.known_release_id IS NULL)
           )
+          AND (?7 OR ({plausible}))
         "#,
         plausible = PLAUSIBLE_DATE_SQL,
         primary = PRIMARY_ONLY_SQL,
@@ -703,6 +707,7 @@ pub async fn list_upcoming_releases_page(
     .bind(has_q)
     .bind(pattern)
     .bind(watch_filter)
+    .bind(include_undated)
     .fetch_one(pool)
     .await?;
 
@@ -736,10 +741,11 @@ pub async fn list_upcoming_releases_page(
             OR (?6 = 'watched' AND w.known_release_id IS NOT NULL)
             OR (?6 = 'unwatched' AND w.known_release_id IS NULL)
           )
+          AND (?7 OR ({plausible}))
         ORDER BY CASE WHEN ({plausible}) THEN 0 ELSE 1 END,
                  kr.release_date ASC,
                  kr.title COLLATE NOCASE
-        LIMIT ?7 OFFSET ?8
+        LIMIT ?8 OFFSET ?9
         "#,
         plausible = PLAUSIBLE_DATE_SQL,
         primary = PRIMARY_ONLY_SQL,
@@ -751,6 +757,7 @@ pub async fn list_upcoming_releases_page(
     .bind(has_q)
     .bind(pattern)
     .bind(watch_filter)
+    .bind(include_undated)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -3037,7 +3044,7 @@ mod tests {
         .expect("undated");
 
         let (rows, total) =
-            list_upcoming_releases_page(&pool, None, false, Some(90), None, 50, 0, today)
+            list_upcoming_releases_page(&pool, None, false, Some(90), None, true, 50, 0, today)
                 .await
                 .expect("windowed");
         assert_eq!(total, 2);
@@ -3045,11 +3052,27 @@ mod tests {
         assert_eq!(titles, ["Near", "Undated"]);
 
         let (all, all_total) =
-            list_upcoming_releases_page(&pool, None, true, None, None, 50, 0, today)
+            list_upcoming_releases_page(&pool, None, true, None, None, true, 50, 0, today)
                 .await
                 .expect("all");
         assert_eq!(all_total, 3);
         assert_eq!(all.len(), 3);
+
+        let (dated, dated_total) =
+            list_upcoming_releases_page(&pool, None, false, Some(90), None, false, 50, 0, today)
+                .await
+                .expect("windowed without undated");
+        assert_eq!(dated_total, 1);
+        let titles: Vec<_> = dated.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Near"]);
+
+        let (all_dated, all_dated_total) =
+            list_upcoming_releases_page(&pool, None, true, None, None, false, 50, 0, today)
+                .await
+                .expect("all without undated");
+        assert_eq!(all_dated_total, 2);
+        let titles: Vec<_> = all_dated.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Near", "Far"]);
     }
 
     #[tokio::test]
@@ -3186,7 +3209,7 @@ mod tests {
         .expect("variant");
 
         let (rows, total) =
-            list_upcoming_releases_page(&pool, None, true, None, None, 50, 0, today)
+            list_upcoming_releases_page(&pool, None, true, None, None, true, 50, 0, today)
                 .await
                 .expect("list");
         assert_eq!(total, 1);

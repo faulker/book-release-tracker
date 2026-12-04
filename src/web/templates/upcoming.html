@@ -4,7 +4,7 @@
 
 {% block content %}
 <h1>Upcoming releases</h1>
-<p class="lede">Upcoming books in tracked series. By default this shows the next 90 days, plus books without a usable release date (those sort last). Switch to All for the full list. Dated books are listed soonest first.</p>
+<p class="lede">Upcoming books in tracked series. By default this shows the next 90 days, soonest first. Switch to All for the full list. Books without a usable release date are hidden unless you tick Show undated (they sort last).</p>
 
 <form class="filter-bar" method="get" action="/upcoming">
   <input type="hidden" name="window" value="{% if window_all %}all{% else %}90{% endif %}">
@@ -15,6 +15,10 @@
     <option value="watched" {% if watched_filter == "watched" %}selected{% endif %}>Watched</option>
     <option value="unwatched" {% if watched_filter == "unwatched" %}selected{% endif %}>Unwatched</option>
   </select>
+  <label class="toggle">
+    <input type="checkbox" name="undated" value="1"{% if show_undated %} checked{% endif %}>
+    Show undated
+  </label>
   <div class="window-toggle" role="group" aria-label="Date window">
     <a class="{% if !window_all %}is-current{% endif %}" href="{{ window_default_href|safe }}">Next 90 days</a>
     <a class="{% if window_all %}is-current{% endif %}" href="{{ window_all_href|safe }}">All</a>
@@ -23,7 +27,7 @@
 </form>
 
 {% if rows.is_empty() %}
-<p class="empty">{% if !pager.q.is_empty() || window_all %}No matching upcoming books.{% else %}Nothing upcoming in the next 90 days (including undated). Try All, or widen your search.{% endif %}</p>
+<p class="empty">{% if !pager.q.is_empty() || window_all %}No matching upcoming books.{% else %}Nothing upcoming in the next 90 days. Try All, Show undated, or widen your search.{% endif %}</p>
 {% else %}
 <div class="table-scroll">
 <table id="upcoming-table">
