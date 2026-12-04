@@ -25,6 +25,8 @@ At minimum, set `audiobookshelf.base_url`, `audiobookshelf.api_key`, and `hardco
 - `BRT_NTFY_TOKEN` overrides `notify.ntfy.token`
 - `BRT_SMTP_PASSWORD` overrides `notify.email.password`
 
+The config file defaults to `./config.toml`. Point it elsewhere with `--config /path/to/config.toml` or the `BRT_CONFIG_PATH` env var. The flag wins if both are set. In Docker, put the config and its `db_path` on a mounted volume so the database survives rebuilds.
+
 Config is validated on load; every problem (missing/invalid fields) is reported at once rather than one at a time.
 
 ## Config reference
@@ -207,7 +209,7 @@ The binary lands in `target/<arch>-unknown-linux-musl/release/book-release-track
 
 ## How it works
 
-Each check syncs libraries/series/items from Audiobookshelf, matches each series against Hardcover by normalized name (falling back to a manual override if one exists), diffs Hardcover's book list against what you own and what's already been seen to classify each book as owned/new/upcoming, enriches events that have an ASIN via Audnexus (narrator, runtime, summary), and notifies every enabled channel. A book is only notified once per state (once as upcoming, once as released), and a notification is only recorded as sent once at least one channel delivered it, so a total outage retries on the next run. Series that can't be confidently matched are left for review on the `/unmatched` dashboard page rather than guessed at.
+Each check syncs libraries/series/items from Audiobookshelf, matches each series against Hardcover by normalized name (falling back to a manual override if one exists), diffs Hardcover's book list against what you own and what's already been seen to classify each book as owned/new/upcoming, enriches events that have an ASIN via Audnexus (narrator, runtime, summary), and notifies every enabled channel. A book is only notified once per state (once as upcoming, once as released), and a book only counts as a new release if it came out in the last 30 days (older unowned books are recorded silently, so a fresh database or newly matched series doesn't announce years-old releases), and a notification is only recorded as sent once at least one channel delivered it, so a total outage retries on the next run. Series that can't be confidently matched are left for review on the `/unmatched` dashboard page rather than guessed at.
 
 ## Notes / limitations
 

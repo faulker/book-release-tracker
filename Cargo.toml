@@ -11,7 +11,7 @@ async-trait = "0.1.91"
 axum = "0.8.9"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10"
-clap = { version = "4.6.4", features = ["derive"] }
+clap = { version = "4.6.4", features = ["derive", "env"] }
 lettre = { version = "0.11.22", default-features = false, features = ["tokio1-rustls", "smtp-transport", "builder", "ring", "webpki-roots"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }

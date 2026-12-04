@@ -8,8 +8,14 @@ use std::path::PathBuf;
 #[derive(Debug, Parser)]
 #[command(name = "book-release-tracker", version, about)]
 pub struct Cli {
-    /// Path to the config file.
-    #[arg(long, global = true, default_value = "./config.toml")]
+    /// Path to the config file. Also settable via `BRT_CONFIG_PATH`; the flag
+    /// wins over the env var.
+    #[arg(
+        long,
+        env = "BRT_CONFIG_PATH",
+        global = true,
+        default_value = "./config.toml"
+    )]
     pub config: PathBuf,
 
     #[command(subcommand)]
@@ -28,4 +34,54 @@ pub enum Command {
     },
     /// Run continuously: periodic checks plus the web dashboard.
     Daemon,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parses args with an explicit env lookup so tests don't race on the
+    /// process environment.
+    fn parse(args: &[&str], env: Option<&str>) -> Cli {
+        // SAFETY: these tests run serially via the shared lock below.
+        let _guard = ENV_LOCK.lock().unwrap();
+        unsafe {
+            match env {
+                Some(v) => std::env::set_var("BRT_CONFIG_PATH", v),
+                None => std::env::remove_var("BRT_CONFIG_PATH"),
+            }
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        unsafe { std::env::remove_var("BRT_CONFIG_PATH") };
+        cli
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn defaults_to_local_config_toml() {
+        let cli = parse(&["brt", "check"], None);
+        assert_eq!(cli.config, PathBuf::from("./config.toml"));
+    }
+
+    #[test]
+    fn config_flag_sets_path() {
+        let cli = parse(&["brt", "--config", "/data/config.toml", "daemon"], None);
+        assert_eq!(cli.config, PathBuf::from("/data/config.toml"));
+    }
+
+    #[test]
+    fn env_var_sets_path() {
+        let cli = parse(&["brt", "daemon"], Some("/env/config.toml"));
+        assert_eq!(cli.config, PathBuf::from("/env/config.toml"));
+    }
+
+    #[test]
+    fn flag_wins_over_env_var() {
+        let cli = parse(
+            &["brt", "--config", "/flag/config.toml", "check"],
+            Some("/env/config.toml"),
+        );
+        assert_eq!(cli.config, PathBuf::from("/flag/config.toml"));
+    }
 }

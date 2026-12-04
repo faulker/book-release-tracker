@@ -17,12 +17,19 @@ use crate::metadata::RemoteBook;
 /// `==`, since positions round-trip through `f64` (e.g. novella 1.5s).
 const POSITION_EPSILON: f64 = 1e-6;
 
+/// A past-dated book only counts as a *new* release if it came out within
+/// this many days. Older books (a fresh database after a container rebuild,
+/// or a series matched for the first time) are recorded silently instead of
+/// flooding notifiers with releases from years ago.
+pub const NEW_RELEASE_WINDOW_DAYS: i64 = 30;
+
 /// A release worth telling the user about. Enrichment fields start `None`
 /// and are filled in by the checker (milestone 6) when an ASIN is present
 /// and Audnexus lookup succeeds; enrichment failure never blocks the event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReleaseEvent {
-    /// `release_date <= today`, not owned, not previously released-notified.
+    /// `release_date <= today` and within `NEW_RELEASE_WINDOW_DAYS`, not
+    /// owned, not previously released-notified.
     NewRelease(ReleaseEventData),
     /// `release_date > today`, not previously upcoming-notified.
     Upcoming(ReleaseEventData),
@@ -108,7 +115,8 @@ pub fn diff_and_classify(
         if !is_owned && let Some(date) = book.release_date {
             if date <= today {
                 let already_notified = existing.is_some_and(|k| k.released_notified_at.is_some());
-                if !already_notified {
+                let is_recent = (today - date).num_days() <= NEW_RELEASE_WINDOW_DAYS;
+                if !already_notified && is_recent {
                     events.push(ReleaseEvent::NewRelease(ReleaseEventData::new(
                         series_name,
                         book,
@@ -250,6 +258,29 @@ mod tests {
 
         assert!(events.is_empty());
         assert_eq!(upserts[0].status, ReleaseStatus::Owned);
+    }
+
+    #[test]
+    fn old_release_is_recorded_without_an_event() {
+        let old = today() - Duration::days(NEW_RELEASE_WINDOW_DAYS + 1);
+        let remote_books = vec![remote("hc-1", "Old Book", Some(1.0), Some(old))];
+
+        let (events, upserts) = diff_and_classify(today(), 1, "Series", &remote_books, &[], &[]);
+
+        assert!(events.is_empty());
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0].status, ReleaseStatus::Released);
+    }
+
+    #[test]
+    fn release_at_window_edge_still_fires() {
+        let edge = today() - Duration::days(NEW_RELEASE_WINDOW_DAYS);
+        let remote_books = vec![remote("hc-1", "Recent Book", Some(1.0), Some(edge))];
+
+        let (events, _) = diff_and_classify(today(), 1, "Series", &remote_books, &[], &[]);
+
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], ReleaseEvent::NewRelease(_)));
     }
 
     #[test]
