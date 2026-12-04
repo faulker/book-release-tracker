@@ -86,10 +86,13 @@ jobs:
             target: aarch64-apple-darwin
           - name: Linux x86_64
             runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+            # musl, not gnu: a static binary runs in Alpine/scratch/distroless
+            # containers. A glibc build fails there with "not found" because
+            # the dynamic loader (/lib64/ld-linux-*.so) doesn't exist.
+            target: x86_64-unknown-linux-musl
           - name: Linux ARM64
             runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
     steps:
       # Checkout the triggering commit, not RELEASE_TAG: on workflow_dispatch the
       # tag is only created after a successful build. Version is stamped below.
@@ -99,6 +102,11 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
+
+      # musl-gcc compiles the C parts of the tree (ring, bundled SQLite).
+      - name: Install musl tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Cache cargo registry and build output
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -149,6 +157,18 @@ jobs:
           echo "Binary reports: ${REPORTED}"
           if [ "$REPORTED" != "book-release-tracker ${VERSION}" ]; then
             echo "Binary version mismatch: expected 'book-release-tracker ${VERSION}', got '${REPORTED}'"
+            exit 1
+          fi
+
+      # Guard against shipping a dynamically linked Linux binary again.
+      - name: Verify static linking
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          INFO="$(file "target/${{ matrix.target }}/release/book-release-tracker")"
+          echo "$INFO"
+          if ! echo "$INFO" | grep -Eq 'statically linked|static-pie linked'; then
+            echo "Linux binary is not statically linked"
             exit 1
           fi
 

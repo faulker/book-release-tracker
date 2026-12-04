@@ -175,7 +175,7 @@ cargo clippy -- -D warnings
 
 ### Releasing
 
-`.github/workflows/release.yml` builds, tests, and publishes a GitHub Release with tarballs for macOS ARM64, Linux x86_64, and Linux ARM64 (each holds the binary, `config.example.toml`, and this README), plus a `checksums-sha256.txt`.
+`.github/workflows/release.yml` builds, tests, and publishes a GitHub Release with tarballs for macOS ARM64, Linux x86_64, and Linux ARM64 (Linux builds are static musl binaries, so they run in Alpine/scratch containers; each holds the binary, `config.example.toml`, and this README), plus a `checksums-sha256.txt`.
 
 - **From the Actions tab:** run the Release workflow and pick `patch`, `minor`, or `major`. It bumps from the latest `v*` tag, builds every target, then commits the new version to `Cargo.toml`/`Cargo.lock` on `main` and pushes the tag. Nothing is committed if a build fails.
 - **From a tag:** set the version in `Cargo.toml` yourself, then `git tag v1.2.3 && git push origin v1.2.3`.
