@@ -1693,6 +1693,7 @@ pub struct SettingsTemplate {
     dashboard_enabled: bool,
     dashboard_bind: String,
     dashboard_timezone: String,
+    notify_new_books: bool,
     ntfy_enabled: bool,
     ntfy_server: String,
     ntfy_topic: String,
@@ -1712,7 +1713,8 @@ const FLASH_SETTINGS_SAVED: &str = "saved";
 const FLASH_SETTINGS_RELOADED: &str = "reloaded";
 
 /// Applies the hot-reloadable subset of `config` to the running daemon
-/// (interval, timezone, library ids, run timeout, Hardcover language).
+/// (interval, timezone, library ids, run timeout, Hardcover language,
+/// new-book notifications).
 async fn apply_live_settings(state: &AppState, config: &config::Config) {
     let live = super::live::LiveSettings::from_config(config);
     if let Some(hc) = state.hardcover.as_ref() {
@@ -1831,6 +1833,7 @@ fn settings_view(
         dashboard_enabled: config.dashboard.enabled,
         dashboard_bind: config.dashboard.bind.clone(),
         dashboard_timezone: config.dashboard.timezone.clone(),
+        notify_new_books: config.notify.new_books,
         ntfy_enabled: config.notify.ntfy.enabled,
         ntfy_server: config.notify.ntfy.server.clone(),
         ntfy_topic: config.notify.ntfy.topic.clone(),
@@ -1859,11 +1862,11 @@ pub async fn settings(
     let config = config::load_file(&state.config_path)?;
     let flash = match query.flash.as_deref() {
         Some(FLASH_SETTINGS_SAVED) => {
-            "Settings saved. Interval, timezone, library ids, run timeout, and Hardcover language are live now. Bind address, dashboard enabled, API tokens/keys, Audnexus, notification channels, and database path still need a daemon restart."
+            "Settings saved. Interval, timezone, library ids, run timeout, Hardcover language, and new-book notifications are live now. Bind address, dashboard enabled, API tokens/keys, Audnexus, notification channels, and database path still need a daemon restart."
                 .to_string()
         }
         Some(FLASH_SETTINGS_RELOADED) => {
-            "Live settings reloaded from the config file (interval, timezone, library ids, run timeout, Hardcover language). Fields that need a restart were not changed in the running process."
+            "Live settings reloaded from the config file (interval, timezone, library ids, run timeout, Hardcover language, new-book notifications). Fields that need a restart were not changed in the running process."
                 .to_string()
         }
         _ => String::new(),
@@ -1906,6 +1909,8 @@ pub struct SettingsForm {
     pub dashboard_bind: String,
     #[serde(default)]
     pub dashboard_timezone: String,
+    #[serde(default)]
+    pub notify_new_books: Option<String>,
     #[serde(default)]
     pub ntfy_enabled: Option<String>,
     #[serde(default)]
@@ -1966,6 +1971,7 @@ fn apply_settings_form(config: &mut config::Config, form: &SettingsForm) {
     config.dashboard.bind = form.dashboard_bind.trim().to_string();
     config.dashboard.timezone = form.dashboard_timezone.trim().to_string();
 
+    config.notify.new_books = form.notify_new_books.is_some();
     config.notify.ntfy.enabled = form.ntfy_enabled.is_some();
     config.notify.ntfy.server = form.ntfy_server.trim().to_string();
     config.notify.ntfy.topic = form.ntfy_topic.trim().to_string();
@@ -1987,9 +1993,10 @@ fn apply_settings_form(config: &mut config::Config, form: &SettingsForm) {
 /// `POST /settings`: overlays the form onto the current config file (blank
 /// secrets keep their stored values), validates the effective result (env
 /// overrides still count), and rewrites `config.toml` atomically. Live fields
-/// (interval, timezone, library ids, run timeout, Hardcover language) are
-/// applied to the running process immediately; bind/credentials/notifications
-/// still need a daemon restart. On validation failure the settings page is
+/// (interval, timezone, library ids, run timeout, Hardcover language,
+/// new-book notifications) are applied to the running process immediately;
+/// bind/credentials/notification channels still need a daemon restart. On
+/// validation failure the settings page is
 /// re-rendered in place with an error banner.
 pub async fn save_settings(
     State(state): State<AppState>,
@@ -2308,6 +2315,7 @@ mod tests {
             library_ids: Vec::new(),
             run_timeout: None,
             hardcover_language: Some("en".to_string()),
+            notify_new_books: true,
         }))
     }
 
@@ -2431,6 +2439,9 @@ db_path = "test.db"
 enabled = true
 bind = "127.0.0.1:8091"
 
+[notify]
+new_books = true
+
 [notify.ntfy]
 enabled = false
 server = ""
@@ -2486,6 +2497,7 @@ to = ""
         hc_max_retries=3&hc_language=en&audnexus_enabled=1&audnexus_region=us&\
         check_interval_days=14&check_db_path=test.db&check_run_timeout_mins=45&\
         dashboard_enabled=1&dashboard_bind=127.0.0.1%3A8091&dashboard_timezone=&\
+        notify_new_books=1&\
         ntfy_server=&ntfy_topic=&\
         ntfy_token=&email_smtp_host=&email_smtp_port=587&email_username=&\
         email_password=&email_from=&email_to=";
@@ -3478,6 +3490,20 @@ to = ""
         // Absent checkboxes mean disabled.
         assert!(!saved.notify.ntfy.enabled);
         assert!(saved.audnexus.enabled);
+        assert!(saved.notify.new_books);
+    }
+
+    #[tokio::test]
+    async fn settings_post_can_disable_new_book_notifications() {
+        let (app, path, live) = settings_app().await;
+
+        let body = SETTINGS_FORM.replace("notify_new_books=1&", "");
+        let response = post_form(&app, "/settings", &body).await;
+
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let saved = crate::config::load_file(&path).expect("reload saved config");
+        assert!(!saved.notify.new_books);
+        assert!(!live.read().await.notify_new_books);
     }
 
     #[tokio::test]

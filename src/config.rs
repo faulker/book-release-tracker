@@ -113,8 +113,18 @@ pub struct DashboardConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotifyConfig {
+    /// Send alerts when a check finds a new or upcoming book in a tracked
+    /// series. Default true so configs written before this flag keep alerting.
+    /// Watch-list reminders are independent of this setting.
+    #[serde(default = "default_notify_new_books")]
+    pub new_books: bool,
     pub ntfy: NtfyConfig,
     pub email: EmailConfig,
+}
+
+/// Default for `notify.new_books` when absent from the config file.
+fn default_notify_new_books() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +358,45 @@ mod tests {
         assert_eq!(config.audiobookshelf.startup_timeout_secs, 300);
         assert_eq!(config.dashboard.bind, "127.0.0.1:8091");
         assert_eq!(config.hardcover.language, "");
+        assert!(config.notify.new_books);
+    }
+
+    #[test]
+    fn missing_notify_new_books_defaults_to_true() {
+        let file = write_temp_config(
+            r#"
+            [audiobookshelf]
+            base_url = "https://abs.example.com"
+            api_key = "key"
+            library_ids = []
+
+            [hardcover]
+            token = "tok"
+            min_request_interval_ms = 1100
+            max_retries = 3
+
+            [audnexus]
+            enabled = true
+            region = "us"
+
+            [check]
+            interval_days = 7
+            db_path = "test.db"
+
+            [dashboard]
+            enabled = true
+            bind = "127.0.0.1:8091"
+
+            [notify.ntfy]
+            enabled = false
+
+            [notify.email]
+            enabled = false
+            "#,
+        );
+
+        let config = load(file.path()).expect("load config without notify.new_books");
+        assert!(config.notify.new_books);
     }
 
     #[test]
@@ -380,6 +429,7 @@ mod tests {
                 timezone: String::new(),
             },
             notify: NotifyConfig {
+                new_books: true,
                 ntfy: NtfyConfig {
                     enabled: false,
                     server: String::new(),

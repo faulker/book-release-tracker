@@ -107,6 +107,7 @@ pub async fn run_check(
     library_ids: &[String],
     today: NaiveDate,
     mode: ScanMode,
+    notify_new_books: bool,
 ) -> Result<CheckReport, CheckError> {
     // Watch-list reminders fire first so they go out even if ABS is down.
     process_reminders(pool, notifiers, today).await?;
@@ -159,7 +160,17 @@ pub async fn run_check(
             continue;
         }
         checked += 1;
-        match process_series(pool, metadata, enricher, notifiers, today, series).await {
+        match process_series(
+            pool,
+            metadata,
+            enricher,
+            notifiers,
+            today,
+            series,
+            notify_new_books,
+        )
+        .await
+        {
             Ok(events) => events_found += events as i64,
             Err(e) => {
                 error!(series = %series.row.abs_name, error = %e, "series check failed; continuing with remaining series");
@@ -377,12 +388,16 @@ pub async fn sync_series(
 ) -> Result<usize, SeriesError> {
     let owned = queries::owned_books_for_series(pool, series.id).await?;
     let synced = SyncedSeries { row: series, owned };
-    process_series(pool, metadata, None, &[], today, &synced).await
+    process_series(pool, metadata, None, &[], today, &synced, true).await
 }
 
 /// Steps 3-6 for one series: resolve its Hardcover match, diff remote books
 /// against owned/known state, persist `known_releases`, then enrich, notify,
 /// and stamp each event. Returns the number of events found.
+///
+/// When `notify_new_books` is false, events are still counted and stamped so
+/// they do not fire later, but no channel is alerted. Watch-list reminders
+/// are handled separately in [`process_reminders`].
 async fn process_series(
     pool: &SqlitePool,
     metadata: &dyn MetadataSource,
@@ -390,6 +405,7 @@ async fn process_series(
     notifiers: &[Box<dyn Notifier>],
     today: NaiveDate,
     series: &SyncedSeries,
+    notify_new_books: bool,
 ) -> Result<usize, SeriesError> {
     // Step 3: matching. `None` means ignored or unmatched; nothing to diff.
     let Some(hardcover_series_id) = resolve_series_match(pool, metadata, &series.row).await? else {
@@ -477,13 +493,27 @@ async fn process_series(
     if notifiers.is_empty() {
         return Ok(event_count);
     }
+    // Discovery alerts off: stamp so the same books are not rediscovered as
+    // events next run, but do not enrich or notify.
+    if !notify_new_books {
+        if event_count > 0 {
+            info!(
+                series = %series.row.abs_name,
+                event_count,
+                "new-book notifications disabled; recording events without alerting"
+            );
+        }
+        for event in &events {
+            stamp_release_event(pool, event, &rows).await?;
+        }
+        return Ok(event_count);
+    }
     for mut event in events {
         enrich_event(&mut event, enricher).await;
 
         let succeeded = dispatch_all(notifiers, &event).await;
-        let (kind, data) = match &event {
-            ReleaseEvent::NewRelease(data) => (NotifiedKind::Released, data),
-            ReleaseEvent::Upcoming(data) => (NotifiedKind::Upcoming, data),
+        let data = match &event {
+            ReleaseEvent::NewRelease(data) | ReleaseEvent::Upcoming(data) => data,
             // diff_and_classify never emits reminders; they come from the
             // watch list in process_reminders.
             ReleaseEvent::Reminder(_) => continue,
@@ -496,18 +526,34 @@ async fn process_series(
             );
             continue;
         }
-        match rows.get(&EventKey::from_event(data)) {
-            Some(row) => queries::stamp_notified(pool, row.id, kind).await?,
-            // Every event comes from a remote book that was just upserted, so
-            // a miss here is a bookkeeping bug; log it rather than panicking.
-            None => error!(
-                series = %data.series_name,
-                book = %data.book_title,
-                "event did not map back to a known_releases row; notification will repeat next run"
-            ),
-        }
+        stamp_release_event(pool, &event, &rows).await?;
     }
     Ok(event_count)
+}
+
+/// Stamps the `known_releases` row for a new-release or upcoming event.
+/// Reminders are ignored; they are stamped on the watch row instead.
+async fn stamp_release_event(
+    pool: &SqlitePool,
+    event: &ReleaseEvent,
+    rows: &HashMap<EventKey, KnownRelease>,
+) -> Result<(), SeriesError> {
+    let (kind, data) = match event {
+        ReleaseEvent::NewRelease(data) => (NotifiedKind::Released, data),
+        ReleaseEvent::Upcoming(data) => (NotifiedKind::Upcoming, data),
+        ReleaseEvent::Reminder(_) => return Ok(()),
+    };
+    match rows.get(&EventKey::from_event(data)) {
+        Some(row) => queries::stamp_notified(pool, row.id, kind).await?,
+        // Every event comes from a remote book that was just upserted, so
+        // a miss here is a bookkeeping bug; log it rather than panicking.
+        None => error!(
+            series = %data.series_name,
+            book = %data.book_title,
+            "event did not map back to a known_releases row; notification will repeat next run"
+        ),
+    }
+    Ok(())
 }
 
 /// Step 3 for one series: manual override first (it wins over everything),

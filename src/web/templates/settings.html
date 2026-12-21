@@ -36,7 +36,7 @@
 <p class="lede">Edits <code>{{ config_path }}</code> directly. Comments in the file are not preserved on save.</p>
 <div class="flash" role="note">
   <strong>Some settings apply live; others need a daemon restart.</strong>
-  Saving (or Reload live settings) applies check interval, timezone, library ids, run timeout, and Hardcover language immediately.
+  Saving (or Reload live settings) applies check interval, timezone, library ids, run timeout, Hardcover language, and new-book notifications immediately.
   Bind address, dashboard enabled, API tokens/keys, Audnexus, notification channels, and database path still need a process restart.
   Disabling the dashboard only takes effect after restart, so you are not locked out of this page mid-session.
 </div>
@@ -160,6 +160,14 @@
   </fieldset>
 
   <fieldset>
+    <legend>Notifications</legend>
+    <div class="field">
+      <label class="check"><input type="checkbox" name="notify_new_books" value="1" {% if notify_new_books %}checked{% endif %}> Notify when a new book is found in a series</label>
+      <span class="hint">Upcoming and newly released books. Watch-list reminders still send when this is off. The dashboard still lists the books either way.</span>
+    </div>
+  </fieldset>
+
+  <fieldset>
     <legend>Notifications: ntfy</legend>
     <div class="field">
       <label class="check"><input type="checkbox" name="ntfy_enabled" value="1" {% if ntfy_enabled %}checked{% endif %}> Enabled</label>
@@ -232,7 +240,7 @@
     <button type="submit" class="ghost" formaction="/settings/reload" formnovalidate>Reload live settings</button>
   </div>
 </form>
-<p class="muted">Reload live settings re-reads the file on disk and applies interval, timezone, library ids, run timeout, and Hardcover language without rewriting the form. Use it after editing <code>config.toml</code> by hand.</p>
+<p class="muted">Reload live settings re-reads the file on disk and applies interval, timezone, library ids, run timeout, Hardcover language, and new-book notifications without rewriting the form. Use it after editing <code>config.toml</code> by hand.</p>
 <script>
   // Warn before saving with Dashboard -> Enabled unchecked: that locks the
   // user out after the next restart (no dashboard auth, but no UI either).

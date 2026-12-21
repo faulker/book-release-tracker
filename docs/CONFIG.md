@@ -44,6 +44,12 @@ bind = "127.0.0.1:8091"
 timezone = ""                # IANA name for Status timestamps (e.g. "America/Denver");
                              # empty = system local time
 
+[notify]
+new_books = true             # alerts when a check finds a new or upcoming book
+                             # in a tracked series. Default true if omitted.
+                             # Watch-list reminders still send when this is false.
+                             # The dashboard still lists the books either way.
+
 [notify.ntfy]
 enabled = false
 server = "https://ntfy.sh"
@@ -60,4 +66,4 @@ from = ""          # required if enabled
 to = ""            # required if enabled
 ```
 
-A log notifier is always active regardless of the `[notify.*]` settings, so every release event shows up in the process log even with ntfy and email both disabled.
+A log notifier is always active regardless of the `[notify.*]` settings, so every release event shows up in the process log even with ntfy and email both disabled. Set `notify.new_books = false` to skip those discovery alerts entirely (including the log line). Watch-list reminders are unaffected.

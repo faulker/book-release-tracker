@@ -149,6 +149,7 @@ async fn run_check(config: &config::Config, partial: bool) -> anyhow::Result<()>
         &config.audiobookshelf.library_ids,
         chrono::Utc::now().date_naive(),
         mode,
+        config.notify.new_books,
     );
     let report = checker::with_timeout(&pool, config.check.run_timeout(), check)
         .await
@@ -211,8 +212,8 @@ async fn run_daemon(
 
     // The scheduler is spawned (not select!-inline) so ctrl-c never cancels a
     // check mid-flight; shutdown is only observed between runs. Live settings
-    // (interval, library ids, run timeout) are re-read each cycle so Settings
-    // reload takes effect without restarting the process.
+    // (interval, library ids, run timeout, new-book notifications) are re-read
+    // each cycle so Settings reload takes effect without restarting the process.
     let scheduler = tokio::spawn(scheduler_loop(
         pool.clone(),
         abs,
@@ -301,8 +302,9 @@ async fn run_daemon(
 /// The daemon's check loop: one full run on startup, then a partial run after
 /// each live interval (series with a book already scheduled for a future date
 /// are skipped), plus dashboard run-now signals carrying their own mode
-/// (which restart the countdown). Interval / library ids / run timeout are
-/// read from `live` each cycle so Settings reload applies without a restart.
+/// (which restart the countdown). Interval / library ids / run timeout /
+/// new-book notifications are read from `live` each cycle so Settings reload
+/// applies without a restart.
 /// Each run also delivers due watch-list reminders (`run_check` does this
 /// first). Runs are strictly serial within this loop, so two checks can never
 /// overlap; run-now presses that arrive mid-run are drained afterwards
@@ -353,9 +355,13 @@ async fn scheduler_loop(
         }
         first_run = false;
 
-        let (library_ids, run_timeout) = {
+        let (library_ids, run_timeout, notify_new_books) = {
             let settings = live.read().await;
-            (settings.library_ids.clone(), settings.run_timeout)
+            (
+                settings.library_ids.clone(),
+                settings.run_timeout,
+                settings.notify_new_books,
+            )
         };
 
         let today = chrono::Utc::now().date_naive();
@@ -369,6 +375,7 @@ async fn scheduler_loop(
             &library_ids,
             today,
             mode,
+            notify_new_books,
         );
         match checker::with_timeout(&pool, run_timeout, check).await {
             Ok(report) => tracing::info!(

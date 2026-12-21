@@ -364,6 +364,7 @@ mod tests {
                 timezone: String::new(),
             },
             notify: NotifyConfig {
+                new_books: true,
                 ntfy: NtfyConfig {
                     enabled: false,
                     server: String::new(),

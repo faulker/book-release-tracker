@@ -1,6 +1,7 @@
 //! Hot-reloadable dashboard/runtime settings shared between the web handlers
-//! and the daemon scheduler. Bind address, ABS credentials, and enabling the
-//! dashboard still need a process restart; everything here can change live.
+//! and the daemon scheduler. Bind address, ABS credentials, enabling the
+//! dashboard, and ntfy/email channels still need a process restart; everything
+//! here can change live.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +16,7 @@ pub struct LiveSettings {
     pub library_ids: Vec<String>,
     pub run_timeout: Option<Duration>,
     pub hardcover_language: Option<String>,
+    pub notify_new_books: bool,
 }
 
 impl LiveSettings {
@@ -28,6 +30,7 @@ impl LiveSettings {
             hardcover_language: Some(config.hardcover.language.clone())
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty()),
+            notify_new_books: config.notify.new_books,
         }
     }
 }

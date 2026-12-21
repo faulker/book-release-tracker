@@ -34,6 +34,11 @@ bind = "127.0.0.1:8091"        # use "0.0.0.0:8091" to allow external access
 timezone = ""                    # IANA name for dashboard timestamps
                                  # (e.g. "America/Denver"). Empty = system local.
 
+[notify]
+new_books = true                 # alerts when a check finds a new or upcoming
+                                 # book in a tracked series. Watch-list reminders
+                                 # still send when this is false.
+
 [notify.ntfy]
 enabled = false
 server = "https://ntfy.sh"

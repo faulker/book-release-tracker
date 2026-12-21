@@ -318,6 +318,7 @@ async fn happy_path_finds_two_events_and_second_run_dedupes() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("first run");
@@ -391,11 +392,73 @@ async fn happy_path_finds_two_events_and_second_run_dedupes() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("second run");
 
     assert_eq!(report.status, CheckRunStatus::Ok);
+    assert_eq!(report.events_found, 0);
+    assert!(recorder.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_new_book_notifications_record_without_alerting() {
+    let abs_server = MockServer::start().await;
+    let hc_server = MockServer::start().await;
+    mount_abs_two_series(&abs_server).await;
+    mount_hardcover_find_series(&hc_server).await;
+    mount_hardcover_books_happy(&hc_server).await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = temp_db(&dir).await;
+    let abs = abs_client(&abs_server);
+    let hardcover = hardcover_client(&hc_server);
+    let recorder = RecordingNotifier::default();
+    let notifiers: Vec<Box<dyn Notifier>> = vec![Box::new(recorder.clone())];
+
+    let report = run_check(
+        &pool,
+        &abs,
+        &hardcover,
+        None,
+        &notifiers,
+        &[],
+        today(),
+        ScanMode::Full,
+        false,
+    )
+    .await
+    .expect("run with notifications disabled");
+
+    assert_eq!(report.status, CheckRunStatus::Ok);
+    assert_eq!(report.events_found, 2);
+    assert!(recorder.recorded().is_empty());
+    assert_eq!(
+        release_state(&pool, "1002").await,
+        ("released".into(), false, true)
+    );
+    assert_eq!(
+        release_state(&pool, "1003").await,
+        ("upcoming".into(), true, false)
+    );
+
+    // Re-enabling later must not replay books that were recorded silently.
+    recorder.clear();
+    let report = run_check(
+        &pool,
+        &abs,
+        &hardcover,
+        None,
+        &notifiers,
+        &[],
+        today(),
+        ScanMode::Full,
+        true,
+    )
+    .await
+    .expect("run with notifications re-enabled");
+
     assert_eq!(report.events_found, 0);
     assert!(recorder.recorded().is_empty());
 }
@@ -426,6 +489,7 @@ async fn partial_scan_skips_series_with_scheduled_future_release() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("full run");
@@ -441,6 +505,7 @@ async fn partial_scan_skips_series_with_scheduled_future_release() {
         &[],
         today(),
         ScanMode::Partial,
+        true,
     )
     .await
     .expect("partial run");
@@ -458,6 +523,7 @@ async fn partial_scan_skips_series_with_scheduled_future_release() {
         &[],
         after_release,
         ScanMode::Partial,
+        true,
     )
     .await
     .expect("partial run after release date");
@@ -497,6 +563,7 @@ async fn ignored_series_is_never_matched_or_checked() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("run with ignored series");
@@ -561,6 +628,7 @@ async fn one_series_failing_yields_partial_and_other_series_still_processed() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("run completes despite one series failing");
@@ -606,6 +674,7 @@ async fn abs_outage_fails_the_run_but_records_it() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("ABS outage returns a failed report, not Err");
@@ -644,6 +713,7 @@ async fn notifier_outage_stores_releases_unstamped_so_next_run_retries() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("run with failing notifier");
@@ -675,6 +745,7 @@ async fn notifier_outage_stores_releases_unstamped_so_next_run_retries() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("retry run");
@@ -783,6 +854,7 @@ async fn enrichment_merges_audnexus_data_into_the_event() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("enriched run");
@@ -831,6 +903,7 @@ async fn enrichment_failure_is_non_fatal_and_event_proceeds_unenriched() {
         &[],
         today(),
         ScanMode::Full,
+        true,
     )
     .await
     .expect("run with failing audnexus");
@@ -886,6 +959,7 @@ async fn series_removed_from_abs_is_archived_and_restored_when_re_added() {
             &[],
             today(),
             ScanMode::Full,
+            true,
         )
     };
 
@@ -943,6 +1017,7 @@ async fn abs_returning_no_series_archives_nothing() {
             &[],
             today(),
             ScanMode::Full,
+            true,
         )
     };
 
